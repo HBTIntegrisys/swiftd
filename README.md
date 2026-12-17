@@ -8,9 +8,39 @@ A small Mac app that downloads files and whole folders from shared Google Drive 
 
 1. Download `SwiftD-<version>.dmg` from the link above and open it.
 2. Drag **SwiftD** onto **Applications**.
-3. Open it from Applications.
+3. Open **SwiftD** from Applications. The first time, macOS blocks it; the next section shows how to allow it.
 
-The app isn't registered with Apple, so macOS blocks it the first time. To allow it, click **Done** on the message, go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**. You do this once on each Mac. Only do it for a copy downloaded from this page.
+### Why macOS asks for verification
+
+The first time you open SwiftD, macOS says it **could not verify** that the app is free of malware. It says this about any app whose developer hasn't registered it with Apple, and SwiftD isn't registered. It doesn't mean that something harmful was found.
+
+Only continue if you downloaded SwiftD from this page.
+
+**macOS 15 or later**
+
+1. On the message, click **Done**. Don't click **Move to Trash**.
+2. Open **System Settings → Privacy & Security** and scroll down to **Security**.
+3. Next to the message that SwiftD was blocked, click **Open Anyway**. If it isn't there, try to open SwiftD again first.
+4. Click **Open Anyway** again, then enter your Mac password or use Touch ID.
+
+**macOS 13 or 14**
+
+1. In Applications, hold **Control** and click **SwiftD**, then choose **Open**.
+2. Click **Open** on the message.
+
+You do this once on each Mac. On a work Mac, your administrator may have turned this option off.
+
+### Other questions macOS may ask
+
+When you save to Documents, Desktop, Downloads or an external disk, macOS may ask whether SwiftD can access that folder. Click **Allow**, or SwiftD can't save your files there.
+
+### Check your download (optional)
+
+To confirm the installer is the one published here, run this in Terminal and compare the result with `SHA256SUMS.txt` on the release page:
+
+```bash
+shasum -a 256 ~/Downloads/SwiftD-*.dmg
+```
 
 ## Use
 

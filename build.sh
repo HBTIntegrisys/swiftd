@@ -5,7 +5,7 @@ cd "${0:A:h}"
 version=$(cat VERSION)
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 app="$work/dmg/SwiftD.app"
-mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$work/AppIcon.iconset" dist
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$work/AppIcon.iconset"
 for arch in x86_64 arm64; do
   swiftc -swift-version 5 -O -target $arch-apple-macos13.0 -module-name SwiftD Sources/Core/*.swift Sources/App/*.swift -o "$work/$arch"
 done
@@ -19,7 +19,7 @@ codesign --force --sign "${SIGN_IDENTITY:--}" "$app"
 codesign --verify --strict --deep "$app"
 ln -s /Applications "$work/dmg/Applications"
 cp "Packaging/How to open the first time.txt" "$work/dmg/"
-rm -f dist/*
+rm -rf dist && mkdir dist
 hdiutil create -quiet -volname "SwiftD" -srcfolder "$work/dmg" -fs HFS+ -format UDZO "dist/SwiftD-$version.dmg"
 (cd dist && shasum -a 256 *.dmg > SHA256SUMS.txt)
 echo "Built dist/SwiftD-$version.dmg"

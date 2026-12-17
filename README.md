@@ -2,7 +2,7 @@
 
 A small Mac app that downloads files and whole folders from shared Google Drive links, and checks that everything arrived.
 
-**[Download the latest version](https://github.com/HBTIntegrisys/drive-downloader/releases/latest)** (macOS 13 or later, Intel and Apple chips)
+**[Download the latest version](https://github.com/HBTIntegrisys/swiftd/releases/latest)** (macOS 13 or later, Intel and Apple chips)
 
 ## Install
 

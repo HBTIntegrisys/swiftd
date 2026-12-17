@@ -57,6 +57,18 @@ You can pause, resume or stop at any time. Stopping keeps the files that are fin
 | Download | Saves the files without overwriting anything |
 | Verify | Compares every file with Drive |
 
+### If a file fails
+
+SwiftD goes on to the next file, then retries the failed one up to 2 times. If it still fails, click **Retry** beside that file, or **Retry** at the top for all of them.
+
+### Logs
+
+Click **Logs** to see what SwiftD has done. You can search, show only problems, and export to a text or CSV file. Logs are kept for 14 days in `~/Library/Application Support/SwiftD/Logs` and stay on your Mac. They shorten Drive links but do include file and folder names, so check them before sharing.
+
+### Updates
+
+SwiftD checks GitHub for a new version once a day and offers to install it. You can also choose **SwiftD → Check for Updates**. Nothing about you or your downloads is sent. After an update, macOS may ask again for access to your folders. Version 1.0.0 doesn't have this, so install a newer version by hand once.
+
 ## Good to know
 
 - It works with links shared as **Anyone with the link**. It never asks you to sign in.

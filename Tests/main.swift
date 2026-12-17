@@ -77,7 +77,8 @@ func tree(_ u: URL) -> [String] { (FileManager.default.enumerator(atPath: u.path
 
 @MainActor func offline() async {
     let client = DriveClient(protocolClasses: [FakeDrive.self])
-    func engine() -> Engine { Engine(client: client, usesScrolling: false) }
+    let log = AppLog(directory: tempDir())
+    func engine(online: @escaping () -> Bool = { true }) -> Engine { Engine(client: client, usesScrolling: false, log: log, retryDelays: [0.3, 0.3], isOnline: online) }
     var c = CRC32C(); c.update(Data("123456789".utf8))
     check(c.base64 == "4waSgw==", "checksum matches the published test value")
     print("links and names")
@@ -163,6 +164,7 @@ func tree(_ u: URL) -> [String] { (FileManager.default.enumerator(atPath: u.path
     FakeDrive.files = [ID("A"): .init(name: "a.mp4", data: a, lieCRC: true)]
     e.start(link: fileLink(ID("A")), destination: dir); _ = await wait { !e.isRunning }
     check(e.items[0].status == .failed("Contents differ from Drive"), "same size but wrong contents is caught")
+    check(e.items[0].retries == 2 && tree(dir) == ["a.mp4"], "bad copy was downloaded again twice, then left")
     FakeDrive.lock.withLock { FakeDrive.files[ID("A")]!.lieCRC = false }
     e.retryFailed(); _ = await wait { !e.isRunning }
     check(e.items[0].status == .verified && tree(dir) == ["a.mp4"], "retry replaces the bad copy")
@@ -172,6 +174,7 @@ func tree(_ u: URL) -> [String] { (FileManager.default.enumerator(atPath: u.path
     FakeDrive.pages[ID("E")] = "<title>Empty</title><div class=\"flip-list\"></div>"
     e.start(link: folderLink(ID("E")), destination: dir); _ = await wait { !e.isRunning }
     check(e.phase == .finished && e.headline == "This folder is empty", "empty folder")
+    await newIn110(engine, log)
 }
 
 let app = NSApplication.shared
@@ -179,7 +182,7 @@ app.setActivationPolicy(.accessory)
 setvbuf(stdout, nil, _IONBF, 0)
 Task { @MainActor in
     let args = CommandLine.arguments
-    if args.count > 2, args[1] == "full" { await full(Array(args.dropFirst(2))) } else if args.count > 3, args[1] == "ui" { await pictures(args[2], URL(fileURLWithPath: args[3])) } else if args.count > 3, args[1] == "live" { await live(args[2], URL(fileURLWithPath: args[3])) } else { await offline() }
+    if args.count > 2, args[1] == "update" { await realUpdate(URL(fileURLWithPath: args[2]), args.count > 3) } else if args.count > 2, args[1] == "full" { await full(Array(args.dropFirst(2))) } else if args.count > 3, args[1] == "ui" { await pictures(args[2], URL(fileURLWithPath: args[3])) } else if args.count > 3, args[1] == "live" { await live(args[2], URL(fileURLWithPath: args[3])) } else { await offline() }
     print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
     exit(failures == 0 ? 0 : 1)
 }

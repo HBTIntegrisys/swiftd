@@ -35,8 +35,15 @@ final class DriveClient {
     func perform(_ request: URLRequest,
                  onResponse: @escaping (HTTPURLResponse) throws -> Bool,
                  onData: @escaping (Data) throws -> Void) async throws {
-        guard DriveClient.isAllowed(request) else { throw DriveError.blocked(request.url?.host ?? "?") }
-        let job = Transfer(onResponse: onResponse, onData: onData)
+        try await DriveClient.perform(request, config: config, allows: DriveClient.isAllowed, onResponse: onResponse, onData: onData)
+    }
+
+    /// `allows` is asked about the request and about every redirect.
+    static func perform(_ request: URLRequest, config: URLSessionConfiguration, allows: @escaping (URLRequest) -> Bool,
+                        onResponse: @escaping (HTTPURLResponse) throws -> Bool,
+                        onData: @escaping (Data) throws -> Void) async throws {
+        guard allows(request) else { throw DriveError.blocked(request.url?.host ?? "?") }
+        let job = Transfer(allows: allows, onResponse: onResponse, onData: onData)
         let session = URLSession(configuration: config, delegate: job, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
         let task = session.dataTask(with: request)
@@ -185,13 +192,15 @@ final class DriveClient {
 }
 
 private final class Transfer: NSObject, URLSessionDataDelegate {
+    private let allows: (URLRequest) -> Bool
     private let onResponse: (HTTPURLResponse) throws -> Bool
     private let onData: (Data) throws -> Void
     private var continuation: CheckedContinuation<Void, Error>?
     private var failure: Error?
     private var declined = false
 
-    init(onResponse: @escaping (HTTPURLResponse) throws -> Bool, onData: @escaping (Data) throws -> Void) {
+    init(allows: @escaping (URLRequest) -> Bool, onResponse: @escaping (HTTPURLResponse) throws -> Bool, onData: @escaping (Data) throws -> Void) {
+        self.allows = allows
         self.onResponse = onResponse
         self.onData = onData
     }
@@ -200,7 +209,7 @@ private final class Transfer: NSObject, URLSessionDataDelegate {
 
     func urlSession(_ s: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                     newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        if DriveClient.isAllowed(request) { return completionHandler(request) }
+        if allows(request) { return completionHandler(request) }
         failure = DriveError.blocked(request.url?.host ?? "?")
         completionHandler(nil)
         task.cancel()

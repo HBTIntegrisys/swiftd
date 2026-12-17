@@ -39,7 +39,7 @@ enum DriveError: LocalizedError, Equatable {
         switch self {
         case .badLink: return "That isn't a Google Drive file or folder link."
         case .noAccess: return "No access. The owner needs to share it as \"Anyone with the link\", or it no longer exists."
-        case .quota: return "Google's download limit reached. Try again within 24 hours."
+        case .quota: return "Google's daily limit reached. Try again within 24 hours."
         case .notDownloadable: return "Can't be downloaded. The owner may have turned off downloads."
         case .unsupported: return "This type of Google file can't be downloaded."
         case .listing: return "Couldn't read the folder list. Try again."

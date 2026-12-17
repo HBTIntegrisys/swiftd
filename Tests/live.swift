@@ -2,7 +2,7 @@ import AppKit
 
 /// Real folder: pause while scrolling and twice inside a file, stop after three files, compare with known-good copies.
 @MainActor func live(_ link: String, _ good: URL) async {
-    let dir = tempDir(), e = Engine()
+    let dir = tempDir(), e = Engine(log: AppLog(directory: tempDir()))
     defer { try? FileManager.default.removeItem(at: dir) }
     e.start(link: link, destination: dir)
     _ = await wait(60) { e.steps[0].detail.hasPrefix("Scrolling,") }

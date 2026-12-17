@@ -2,6 +2,9 @@ import SwiftUI
 
 struct ContentView: View {
     @ObservedObject var engine: Engine
+    @ObservedObject var updater: Updater
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.openURL) private var openURL
     @AppStorage("destination") private var destinationPath = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0].path
     @State var link = ""
     @State private var linkError: String?
@@ -11,6 +14,7 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            updateBar
             form.frame(maxWidth: .infinity, alignment: .leading).padding(18)
             Divider()
             stepRows.padding(.horizontal, 18).padding(.vertical, 4)
@@ -21,8 +25,52 @@ struct ContentView: View {
             Divider()
             fileList
         }
-        .frame(minWidth: 540, minHeight: 620)
+        .frame(minWidth: 600, minHeight: 640)
         .background(Color(nsColor: .windowBackgroundColor))
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button { openWindow(id: "logs") } label: { Text("Logs").padding(.horizontal, 6) }
+                    .help("See what SwiftD has done, and any problems")
+            }
+        }
+        .task { await updater.checkDaily() }
+    }
+
+    // MARK: Updates
+
+    @ViewBuilder private var updateBar: some View {
+        switch updater.state {
+        case .idle, .checking: EmptyView()
+        case .upToDate:
+            bar("SwiftD \(updater.current) is the latest version.") { PaddedButton("OK") { updater.later() } }
+        case .failed(let why):
+            bar(why) { PaddedButton("OK") { updater.later() } }
+        case .available(let r):
+            bar(engine.isRunning ? "SwiftD \(r.version) is available. You can update when this download ends." : "SwiftD \(r.version) is available. You have \(updater.current).") {
+                PaddedButton("What's new") { openURL(r.page) }
+                PaddedButton("Later") { updater.later() }
+                if !engine.isRunning {
+                    PaddedButton("Update") { Task { if await updater.install() { updater.restart() } } }.buttonStyle(.borderedProminent)
+                }
+            }
+        case .installing(let r, let f):
+            bar("Downloading and checking SwiftD \(r.version), then it restarts") { ProgressBar(value: f, color: .accentColor).frame(width: 120) }
+        }
+    }
+
+    private var isUpdating: Bool { if case .installing = updater.state { return true } else { return false } }
+
+    private func bar<Content: View>(_ text: String, @ViewBuilder _ content: () -> Content) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Text(text).fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 8)
+                content().fixedSize()
+            }
+            .padding(.horizontal, 18).padding(.vertical, 10)
+            Divider()
+        }
+        .background(Color.accentColor.opacity(0.12))
     }
 
     // MARK: Link, folder and buttons
@@ -35,7 +83,7 @@ struct ContentView: View {
                     .textFieldStyle(.roundedBorder)
                     .onSubmit(start)
                     .onChange(of: link) { _ in linkError = nil }
-                Button("Paste") {
+                PaddedButton("Paste") {
                     if let s = NSPasteboard.general.string(forType: .string) { link = s.trimmingCharacters(in: .whitespacesAndNewlines) }
                 }
                 .fixedSize()
@@ -47,9 +95,9 @@ struct ContentView: View {
             row("Save to") {
                 Label(shortPath, systemImage: "folder").lineLimit(1).truncationMode(.head).help(destinationPath)
                 Spacer(minLength: 8)
-                Button("Choose folder", action: choose).disabled(engine.isRunning).fixedSize()
+                PaddedButton("Choose folder", action: choose).disabled(engine.isRunning).fixedSize()
             }
-            row("") { buttons.fixedSize() }.padding(.top, 4)
+            row("") { buttons.fixedSize() }.controlSize(.large).padding(.top, 4)
         }
     }
 
@@ -63,26 +111,26 @@ struct ContentView: View {
     @ViewBuilder private var buttons: some View {
         switch engine.phase {
         case .idle, .stopped, .couldNotStart:
-            Button("Start download", action: start).buttonStyle(.borderedProminent)
-            if engine.phase != .idle, engine.savedCount > 0 { Button("Show in Finder", action: reveal) }
+            PaddedButton("Start download", action: start).buttonStyle(.borderedProminent).disabled(isUpdating)
+            if engine.phase != .idle, engine.savedCount > 0 { PaddedButton("Show in Finder", action: reveal) }
         case .running:
             if engine.isPaused {
-                Button { engine.resume() } label: { Label("Resume", systemImage: "play.fill") }.buttonStyle(.borderedProminent)
+                Button { engine.resume() } label: { Label("Resume", systemImage: "play.fill").padding(.horizontal, 6) }.buttonStyle(.borderedProminent)
             } else {
-                Button { engine.pause() } label: { Label("Pause", systemImage: "pause.fill") }.disabled(engine.isStopping)
+                Button { engine.pause() } label: { Label("Pause", systemImage: "pause.fill").padding(.horizontal, 6) }.disabled(engine.isStopping)
             }
-            Button { engine.stop() } label: { Label(engine.isStopping ? "Stopping…" : "Stop", systemImage: "stop.fill") }
+            Button { engine.stop() } label: { Label(engine.isStopping ? "Stopping…" : "Stop", systemImage: "stop.fill").padding(.horizontal, 6) }
                 .disabled(engine.isStopping)
         case .finished:
             if engine.retryableCount > 0 {
-                Button("Retry \(engine.retryableCount) failed \(engine.retryableCount == 1 ? "file" : "files")") { follow = true; engine.retryFailed() }
-                    .buttonStyle(.borderedProminent)
+                PaddedButton("Retry \(engine.retryableCount) failed \(engine.retryableCount == 1 ? "file" : "files")") { follow = true; engine.retryFailed() }
+                    .buttonStyle(.borderedProminent).disabled(isUpdating)
             }
             if engine.savedCount > 0 {
-                if engine.retryableCount > 0 { Button("Show in Finder", action: reveal) }
-                else { Button("Show in Finder", action: reveal).buttonStyle(.borderedProminent) }
+                if engine.retryableCount > 0 { PaddedButton("Show in Finder", action: reveal) }
+                else { PaddedButton("Show in Finder", action: reveal).buttonStyle(.borderedProminent) }
             }
-            Button("New download") { link = ""; engine.clear() }
+            PaddedButton("New download") { link = ""; engine.clear() }
         }
     }
 
@@ -94,7 +142,7 @@ struct ContentView: View {
     }
 
     private func start() {
-        guard !engine.isRunning, engine.phase != .finished || !link.isEmpty else { return }
+        guard !engine.isRunning, !isUpdating, engine.phase != .finished || !link.isEmpty else { return }
         do { _ = try parseLink(link) } catch {
             linkError = link.trimmingCharacters(in: .whitespaces).isEmpty ? "Paste a Google Drive link first." : error.localizedDescription
             return
@@ -195,7 +243,8 @@ struct ContentView: View {
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         ForEach(Array(engine.items.enumerated()), id: \.element.id) { i, item in
-                            FileRow(number: i + 1, numberWidth: digits * 9, item: item, isCurrent: i == engine.current)
+                            FileRow(number: i + 1, numberWidth: digits * 9, item: item, isCurrent: i == engine.current,
+                                    retry: engine.canRetryNow(item) && !isUpdating ? { engine.retry(item.id) } : nil)
                         }
                     }
                 }
@@ -213,6 +262,18 @@ struct ContentView: View {
         guard follow, let c = engine.current, engine.items.indices.contains(c) else { return }
         proxy.scrollTo(engine.items[c].id, anchor: .center)
     }
+}
+
+struct PaddedButton: View {
+    var title: String
+    var action: () -> Void
+
+    init(_ title: String, action: @escaping () -> Void) {
+        self.title = title
+        self.action = action
+    }
+
+    var body: some View { Button(action: action) { Text(title).padding(.horizontal, 6) } }
 }
 
 struct ProgressBar: View {
@@ -237,6 +298,7 @@ struct FileRow: View {
     var numberWidth: CGFloat
     var item: FileItem
     var isCurrent: Bool
+    var retry: (() -> Void)?
 
     private var percent: Double {
         guard let s = item.size, s > 0 else { return 0 }
@@ -255,19 +317,27 @@ struct FileRow: View {
                 if item.status == .downloading, item.size != nil { ProgressBar(value: percent, color: .accentColor) }
                 else { Text(look.text).foregroundStyle(look.color).lineLimit(1).help(look.text) }
             }
-            .frame(width: item.status.isFailed ? 270 : 130, alignment: .leading)
+            .frame(width: item.status.isFailed ? 215 : 130, alignment: .leading)
+            if item.status.isFailed {
+                Group {
+                    if let retry = retry { Button(action: retry) { Text("Retry").padding(.horizontal, 6) }.accessibilityLabel("Retry \(item.name)") }
+                }
+                .frame(width: 70, alignment: .trailing)
+            }
         }
         .monospacedDigit()
         .padding(.horizontal, 18)
-        .frame(height: 32)
+        .frame(height: 38)
         .background(isCurrent ? Color.primary.opacity(0.07) : .clear)
         .overlay(alignment: .bottom) { Divider() }
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .contain)
     }
 
     private var look: (icon: String, text: String, color: Color) {
         switch item.status {
         case .waiting: return ("clock", "Waiting", .secondary)
+        case .willRetry(let n): return ("arrow.clockwise", "Will retry, \(n) of \(Engine.mostRetries)", .orange)
+        case .notDownloaded: return ("minus", "Not downloaded", .secondary)
         case .downloading: return ("arrow.down", "Downloading", .accentColor)
         case .paused: return ("pause.fill", item.size == nil ? "Paused" : "Paused at \(Int(percent * 100))%", .orange)
         case .downloaded: return ("checkmark", "Downloaded", .secondary)

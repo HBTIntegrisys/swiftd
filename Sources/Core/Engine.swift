@@ -1,8 +1,13 @@
 import Foundation
 import Combine
+import Network
 
 enum FileStatus: Equatable {
     case waiting, downloading, paused, downloaded, checking, verified
+    /// Failed for now; tried again after the other files, as retry 1 or 2.
+    case willRetry(Int)
+    /// Not reached before the download was stopped.
+    case notDownloaded
     /// A Google Doc, Sheet, Slides or Drawing: exported on request, so Drive has no size to compare.
     case exported
     case failed(String)
@@ -22,6 +27,9 @@ struct FileItem: Identifiable {
     var received: Int64 = 0
     var status: FileStatus = .waiting
     var canRetry = true
+    var retries = 0
+    /// Saved, but it did not match Drive.
+    var isBadCopy = false
     var saved: URL?
 }
 
@@ -64,14 +72,32 @@ final class Engine: ObservableObject {
     private var beforePause = ""
     private var speeds: [(time: TimeInterval, bytes: Int64)] = []
 
-    init(client: DriveClient = DriveClient(), usesScrolling: Bool = true) {
+    static let mostRetries = 2
+    private let log: AppLog
+    private let retryDelays: [Double]
+    private let isOnline: () -> Bool
+    private var queue: [Int] = []
+    private var todo: [Int] = []
+    private var partials: [UUID: Sink] = [:]
+
+    init(client: DriveClient = DriveClient(), usesScrolling: Bool = true, log: AppLog? = nil,
+         retryDelays: [Double] = [5, 15], isOnline: @escaping () -> Bool = Connection.shared.isOnline) {
         self.client = client
         self.usesScrolling = usesScrolling
+        self.log = log ?? .shared
+        self.retryDelays = retryDelays
+        self.isOnline = isOnline
     }
 
     var isRunning: Bool { phase == .running }
     var failedIndices: [Int] { items.indices.filter { items[$0].status.isFailed } }
     var retryableCount: Int { items.filter { $0.status.isFailed && $0.canRetry }.count }
+    var waitingForRetry: Int { items.filter { if case .willRetry = $0.status { return true } else { return false } }.count }
+    /// One file can be retried once the run is over, or joined to the queue while files are still downloading.
+    func canRetryNow(_ item: FileItem) -> Bool {
+        guard item.status.isFailed, item.canRetry, !isStopping else { return false }
+        return !isRunning || (steps[2].state == .active && item.ref.kind != .folder)
+    }
     var savedCount: Int { items.filter { $0.status.isSaved }.count }
 
     // MARK: Controls
@@ -82,30 +108,52 @@ final class Engine: ObservableObject {
         self.destination = destination
         launch { [self] in
             begin(0, "Reading the link")
-            let ref = try await retrying { try await self.client.resolve(try parseLink(link)) }
+            let given = try parseLink(link)
+            log.info("Download started, link \(shortLink(given)), saving to \(shortPath(destination))")
+            let ref = try await retrying { try await self.client.resolve(given) }
             if ref.kind == .folder { try await walk(ref, path: [], title: nil) }
             else { items.append(FileItem(name: "File", ref: ref, path: [])) }
             finishFinding()
             try await measure()
-            try await download()
-            try await verify()
+            try await downloadAndVerify()
         }
     }
 
-    func retryFailed() {
-        guard !isRunning, retryableCount > 0 else { return }
+    func retryFailed() { retry(Set(items.filter { $0.status.isFailed && $0.canRetry }.map(\.id))) }
+
+    func retry(_ id: UUID) {
+        guard let i = items.firstIndex(where: { $0.id == id }), canRetryNow(items[i]) else { return }
+        guard isRunning else { return retry([id]) }
+        log.info("\(items[i].name) added back to the queue by hand")
+        makeReady(i)
+        items[i].retries = 0
+        queue.append(i)
+        if !todo.contains(i) { todo.append(i) }
+    }
+
+    /// Clears a failed file so that it can be downloaded again.
+    private func makeReady(_ i: Int) {
+        // This copy was saved by SwiftD and is known to be bad.
+        if let bad = items[i].saved { try? FileManager.default.removeItem(at: bad) }
+        items[i].saved = nil
+        items[i].isBadCopy = false
+        items[i].received = 0
+        items[i].size = nil
+        items[i].status = .waiting
+    }
+
+    private func retry(_ ids: Set<UUID>) {
+        let chosen = items.filter { ids.contains($0.id) && $0.status.isFailed && $0.canRetry }
+        guard !isRunning, !chosen.isEmpty else { return }
         launch { [self] in
             errorText = nil
+            log.info("Retrying \(chosen.count == 1 ? chosen[0].name : count(chosen.count)) by hand")
             for i in 2...3 { steps[i] = Step(title: steps[i].title) }
-            let lostFolders = items.filter { $0.status.isFailed && $0.canRetry && $0.ref.kind == .folder }
+            let lostFolders = chosen.filter { $0.ref.kind == .folder }
             items.removeAll { i in lostFolders.contains { $0.id == i.id } }
-            for i in items.indices where items[i].status.isFailed && items[i].canRetry {
-                // A file that failed its check was saved by this app and is known to be bad.
-                if let bad = items[i].saved { try? FileManager.default.removeItem(at: bad) }
-                items[i].saved = nil
-                items[i].received = 0
-                items[i].size = nil
-                items[i].status = .waiting
+            for i in items.indices where ids.contains(items[i].id) {
+                makeReady(i)
+                items[i].retries = 0
             }
             if !lostFolders.isEmpty {
                 begin(0, "Reading folders again")
@@ -113,8 +161,7 @@ final class Engine: ObservableObject {
                 finishFinding()
             }
             try await measure()
-            try await download()
-            try await verify()
+            try await downloadAndVerify()
         }
     }
 
@@ -123,6 +170,7 @@ final class Engine: ObservableObject {
         isPaused = true
         if let c = current, items[c].status == .downloading { items[c].status = .paused }
         transfer?.cancel()
+        log.info("Paused")
         beforePause = subline
         subline = "Paused. Resume carries on from here."
         keepAwake(false)
@@ -131,6 +179,7 @@ final class Engine: ObservableObject {
     func resume() {
         guard isRunning, isPaused else { return }
         isPaused = false
+        log.info("Resumed")
         speeds = []
         if let c = current, items[c].status == .paused { items[c].status = .downloading }
         subline = steps[2].state == .active ? "Resuming…" : beforePause
@@ -179,10 +228,9 @@ final class Engine: ObservableObject {
                 if isStopping || error is CancellationError {
                     phase = .stopped
                     if let a = active { steps[a].state = .notStarted; steps[a].detail = "Stopped" }
-                    for i in items.indices where [.downloading, .paused].contains(items[i].status) { items[i].status = .waiting; items[i].received = 0 }
                     for i in items.indices where items[i].status == .checking { items[i].status = .downloaded }
-                    headline = "Stopped"
-                    subline = savedCount == 0 ? "No files were saved." : "\(count(savedCount)) saved. The rest were not downloaded."
+                    showStopped()
+                    log.info("Stopped. \(count(savedCount)) saved")
                 } else {
                     phase = .couldNotStart
                     let text = error.localizedDescription
@@ -190,20 +238,37 @@ final class Engine: ObservableObject {
                     errorText = text
                     headline = "Download didn't finish"
                     subline = text
+                    log.error("Download didn't finish. \(text)")
+                }
+                for i in items.indices where !items[i].status.isSaved && !items[i].status.isFailed {
+                    items[i].status = .notDownloaded
+                    items[i].received = 0
                 }
             }
+            for s in partials.values { s.discard() }
+            partials = [:]
             isPaused = false
             isStopping = false
             keepAwake(false)
         }
     }
 
+    private func showStopped() {
+        headline = "Stopped"
+        subline = savedCount == 0 ? "No files were saved." : "\(count(savedCount)) saved. The rest were not downloaded."
+    }
+
     private func conclude() {
+        defer { if bad() == 0 { log.info("\(headline). \(subline)") } else { log.warning("\(headline). \(subline)") } }
         phase = .finished
         current = failedIndices.first
         let bytes = items.filter { $0.status.isSaved }.reduce(Int64(0)) { $0 + $1.received }
-        let bad = failedIndices.count
-        if items.isEmpty {
+        let bad = bad()
+        if items.contains(where: { $0.status == .notDownloaded }), bad == 0 {
+            phase = .stopped
+            showStopped()
+            fraction = Double(savedCount) / Double(items.count)
+        } else if items.isEmpty {
             headline = "This folder is empty"
             subline = "There was nothing to download."
             fraction = nil
@@ -218,6 +283,7 @@ final class Engine: ObservableObject {
         }
     }
 
+    private func bad() -> Int { failedIndices.count }
     private func count(_ n: Int) -> String { n == 1 ? "1 file" : "\(n) files" }
 
     private func begin(_ i: Int, _ detail: String) {
@@ -238,11 +304,28 @@ final class Engine: ObservableObject {
         var tries = 0
         while true {
             try await checkpoint()
-            do { return try await work() } catch let e as DriveError where e.isTemporary && tries < 3 {
+            do { return try await work() } catch let e as DriveError where e.isTemporary {
+                if try await waitForConnection() { continue }
+                guard tries < Engine.mostRetries else { throw e }
                 tries += 1
-                try await Task.sleep(nanoseconds: UInt64(tries) * 1_500_000_000)
+                try await Task.sleep(nanoseconds: UInt64(min(Double(tries) * 1.5, retryDelays[0]) * 1e9))
             }
         }
+    }
+
+    /// Being offline is not the file's fault, so wait for the connection instead of using up its retries.
+    private func waitForConnection() async throws -> Bool {
+        guard !isOnline() else { return false }
+        log.warning("No internet connection. Waiting to continue")
+        let text = subline
+        while !isOnline() {
+            try await checkpoint()
+            subline = "No internet connection. Waiting to continue…"
+            try await Task.sleep(nanoseconds: 300_000_000)
+        }
+        subline = text
+        log.info("Internet connection is back")
+        return true
     }
 
     private func keepAwake(_ on: Bool) {
@@ -290,6 +373,7 @@ final class Engine: ObservableObject {
         }
         if let e = listError {
             if isRoot { throw e }
+            log.error("Folder \(title ?? "") couldn't be read. \(e.localizedDescription)")
             items.append(FileItem(name: title ?? "Folder", ref: ref, path: path, status: .failed(e.localizedDescription)))
             return
         }
@@ -306,7 +390,10 @@ final class Engine: ObservableObject {
                 if real.kind == .folder { subfolders.append((name, real)) }
                 else { items.append(FileItem(name: name, ref: real, path: path)) }
             } catch is CancellationError { throw CancellationError() }
-            catch { items.append(FileItem(name: name, ref: found, path: path, status: .failed(error.localizedDescription))) }
+            catch {
+                log.error("\(name) couldn't be opened. \(error.localizedDescription)")
+                items.append(FileItem(name: name, ref: found, path: path, status: .failed(error.localizedDescription)))
+            }
             steps[0].detail = "\(items.count) found so far"
         }
         for (name, sub) in subfolders {
@@ -323,6 +410,7 @@ final class Engine: ObservableObject {
         let isFolder = rootName != nil
         let end = !isFolder || !usesScrolling ? "" : scrollConfirmed ? ", end of folder reached" : ", but scrolling couldn't confirm the count"
         steps[0].detail = "\(count(items.count)) found" + end
+        if scrollConfirmed { log.info(steps[0].detail) } else { log.warning(steps[0].detail) }
     }
 
     // MARK: 2. Check space
@@ -354,6 +442,7 @@ final class Engine: ObservableObject {
                 case .failure(let e):
                     items[i].status = .failed(e.localizedDescription)
                     items[i].canRetry = (e as? DriveError) != .notDownloadable
+                    log.error("\(items[i].name) failed. \(e.localizedDescription)")
                 }
                 done += 1
                 steps[1].detail = "Size \(done) of \(todo.count)"
@@ -369,44 +458,92 @@ final class Engine: ObservableObject {
         if free > 0, need + 50 << 20 > free { throw DriveError.tooBig(need: need, free: free) }
         steps[1].state = .done
         steps[1].detail = (need == 0 && todo.isEmpty ? "Google sets the size on export" : "\(formatBytes(need)) needed") + (free > 0 ? ", \(formatBytes(free)) free" : "")
+        log.info(steps[1].detail)
     }
 
     // MARK: 3. Download
 
+    private func downloadAndVerify() async throws {
+        while true {
+            try await download()
+            try await verify()
+            let again = items.indices.filter { items[$0].isBadCopy && items[$0].retries < Engine.mostRetries }
+            if again.isEmpty { return }
+            for i in again {
+                makeReady(i)
+                items[i].retries += 1
+                log.warning("\(items[i].name) will be downloaded again, retry \(items[i].retries) of \(Engine.mostRetries)")
+            }
+        }
+    }
+
     private func download() async throws {
-        let todo = items.indices.filter { items[$0].status == .waiting }
+        todo = items.indices.filter { items[$0].status == .waiting }
+        queue = todo
         begin(2, "")
         speeds = []
         if !items.isEmpty { try prepareFolders() }
-        let expected = todo.reduce(Int64(0)) { $0 + (items[$1].size ?? 0) }
-        var before: Int64 = 0
-        for (n, i) in todo.enumerated() {
-            try await checkpoint()
-            current = i
-            items[i].status = .downloading
-            let ticker = Task { @MainActor [weak self, before] in
-                while !Task.isCancelled {
-                    self?.report(i, n: n, of: todo.count, before: before, expected: expected)
-                    try? await Task.sleep(nanoseconds: 250_000_000)
-                }
+        while true {
+            while !queue.isEmpty {
+                let i = queue.removeFirst()
+                try await checkpoint()
+                try await attempt(i)
             }
-            defer { ticker.cancel() }
-            do {
-                try await fetch(i)
-                items[i].status = .downloaded
-            } catch {
-                if isStopping || error is CancellationError { throw CancellationError() }
-                items[i].received = 0
-                items[i].status = .failed(error.localizedDescription)
-                // A full disk or missing folder will fail every other file too.
-                if case .disk = error as? DriveError, !FileManager.default.isWritableFile(atPath: destination.path) { throw error }
-            }
-            before += items[i].received
+            // Everything else has had its turn, so go back to what failed.
+            let again = items.indices.filter { if case .willRetry = items[$0].status { return true } else { return false } }
+            if again.isEmpty { break }
+            current = nil
+            let delay = retryDelays[min(items[again[0]].retries, retryDelays.count - 1)]
+            subline = "Retrying \(count(again.count)) in a few seconds…"
+            let end = Date().addingTimeInterval(delay)
+            while Date() < end { try await checkpoint(); try await Task.sleep(nanoseconds: 100_000_000) }
+            queue = again + queue
         }
         current = nil
         let bad = failedIndices.count
         steps[2].state = bad == 0 ? .done : .failed
         steps[2].detail = "\(count(savedCount)) saved" + (bad == 0 ? "" : ", \(bad) failed")
+    }
+
+    /// Downloads one file. If it fails, the next file goes ahead and this one waits for its retry.
+    private func attempt(_ i: Int) async throws {
+        current = i
+        if case .willRetry(let n) = items[i].status {
+            items[i].retries = n
+            log.info("\(items[i].name) retry \(n) of \(Engine.mostRetries) started")
+        } else { log.info("\(items[i].name) started") }
+        items[i].status = isPaused ? .paused : .downloading
+        let ticker = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                self?.report(i)
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+        }
+        defer { ticker.cancel() }
+        let began = Date()
+        do {
+            try await fetch(i)
+            items[i].status = .downloaded
+            log.info("\(items[i].name) downloaded, \(formatBytes(items[i].received)) in \(max(1, Int(Date().timeIntervalSince(began).rounded()))) s")
+        } catch {
+            if isStopping || error is CancellationError { throw CancellationError() }
+            let why = error.localizedDescription, sink = partials[items[i].id], retries = items[i].retries
+            items[i].received = sink?.count ?? 0
+            let tried = retries == 0 ? "failed" : "retry \(retries) of \(Engine.mostRetries) failed"
+            if (error as? DriveError)?.isTemporary == true, retries < Engine.mostRetries {
+                items[i].status = .willRetry(retries + 1)
+                log.warning("\(items[i].name) \(tried) at \(formatBytes(items[i].received)), will retry later. \(why)")
+                return
+            }
+            sink?.discard()
+            partials[items[i].id] = nil
+            items[i].received = 0
+            items[i].status = .failed(why)
+            if (error as? DriveError) == .notDownloadable { items[i].canRetry = false }
+            log.error("\(items[i].name) \(tried), left for manual retry. \(why)")
+            // A full disk or missing folder will fail every other file too.
+            if case .disk = error as? DriveError, !FileManager.default.isWritableFile(atPath: destination.path) { throw error }
+        }
     }
 
     private func prepareFolders() throws {
@@ -421,16 +558,17 @@ final class Engine: ObservableObject {
         } catch { throw DriveError.disk(error.localizedDescription) }
     }
 
-    private var sink: Sink?
-
-    private func report(_ i: Int, n: Int, of total: Int, before: Int64, expected: Int64) {
-        guard let s = sink, items.indices.contains(i), [.downloading, .paused].contains(items[i].status) else { return }
+    private func report(_ i: Int) {
+        guard let s = partials[items[i].id], [.downloading, .paused].contains(items[i].status) else { return }
         let got = s.count
         if items[i].received != got { items[i].received = got }
-        let done = before + got
-        fraction = expected > 0 ? min(1, Double(done) / Double(expected)) : Double(n) / Double(total)
-        let title = expected > 0 ? "\(formatBytes(done)) of \(formatBytes(expected))" : "\(formatBytes(done)) so far"
-        let detail = (isPaused ? "Paused at file " : "File ") + "\(n + 1) of \(total)"
+        var done: Int64 = 0, expected: Int64 = 0
+        for k in todo where !items[k].status.isFailed { done += items[k].received; expected += items[k].size ?? items[k].received }
+        let known = todo.contains { items[$0].size != nil }
+        fraction = known && expected > 0 ? min(1, Double(done) / Double(expected)) : Double(todo.filter { items[$0].status.isSaved }.count) / Double(max(1, todo.count))
+        let title = known ? "\(formatBytes(done)) of \(formatBytes(expected))" : "\(formatBytes(done)) so far"
+        let retry = items[i].retries > 0 ? ", retry \(items[i].retries) of \(Engine.mostRetries)" : ""
+        let detail = (isPaused ? "Paused at file " : "File ") + "\(i + 1) of \(items.count)" + retry
         if steps[2].detail != detail { steps[2].detail = detail }
         if headline != title { headline = title }
         guard !isPaused else { return }
@@ -441,8 +579,10 @@ final class Engine: ObservableObject {
         guard let first = speeds.first, now - first.time > 1 else { return }
         let rate = Double(done - first.bytes) / (now - first.time)
         if rate < 1 { subline = "Waiting for Google Drive…" }
-        else if expected > 0 { subline = "\(formatBytes(Int64(rate)))/s, \(timeLeft(Double(expected - done) / rate))" }
+        else if known { subline = "\(formatBytes(Int64(rate)))/s, \(timeLeft(Double(expected - done) / rate))" }
         else { subline = "\(formatBytes(Int64(rate)))/s" }
+        let later = waitingForRetry
+        if later > 0 { subline += ". \(count(later)) will be retried." }
     }
 
     private func timeLeft(_ s: Double) -> String {
@@ -451,25 +591,19 @@ final class Engine: ObservableObject {
         return m < 60 ? "about \(m) min left" : "about \(m / 60) h \(m % 60) min left"
     }
 
-    /// Downloads one file, continuing from the last byte after a pause or a dropped connection.
+    /// Downloads one file, continuing from the last byte after a pause, or on a retry after a dropped connection.
     private func fetch(_ i: Int) async throws {
         let item = items[i]
         let folder = rootName == nil ? root! : item.path.reduce(root!) { $0.appendingPathComponent($1) }
         var name = safeName(item.name)
         if let ext = item.ref.kind.exportFormat, !name.lowercased().hasSuffix("." + ext) { name += "." + ext }
-        let part = freeURL(folder.appendingPathComponent(name + ".part"))
-        guard FileManager.default.createFile(atPath: part.path, contents: nil), let handle = try? FileHandle(forWritingTo: part)
-        else { throw DriveError.disk("can't write to \(folder.lastPathComponent)") }
-        let sink = Sink(handle, expected: item.size)
-        self.sink = sink
-        var kept = false
+        let sink = partials[item.id] ?? Sink(freeURL(folder.appendingPathComponent(name + ".part")), expected: item.size)
+        partials[item.id] = sink
+        try sink.open()
         defer {
-            self.sink = nil
             transfer = nil
-            try? handle.close()
-            if !kept { try? FileManager.default.removeItem(at: part) }
+            sink.close()
         }
-        var tries = 0
         while true {
             try await checkpoint()
             items[i].status = .downloading
@@ -489,23 +623,26 @@ final class Engine: ObservableObject {
                 if isStopping { throw CancellationError() }
                 // Paused: the part-finished file stays, and the loop waits at the checkpoint.
                 continue
-            } catch let e as DriveError where e.isTemporary && tries < 5 {
-                tries = sink.count > offset ? 1 : tries + 1
-                if !isPaused { subline = "Connection lost. Trying again…" }
-                try await Task.sleep(nanoseconds: UInt64(min(tries * 2, 10)) * 1_000_000_000)
+            } catch let e as DriveError where e.isTemporary {
+                if sink.takeRestart() {
+                    log.warning("\(item.name) changed on Drive, starting it again")
+                    continue
+                }
+                if try await waitForConnection() { continue }
+                throw e
             }
         }
         do {
-            try handle.synchronize()
+            try sink.synchronize()
             // A single Google Doc link carries no name until Google exports it.
             if rootName == nil, item.ref.kind.exportFormat != nil, let real = sink.name { name = safeName(real) }
             let final = freeURL(folder.appendingPathComponent(name))
-            try FileManager.default.moveItem(at: part, to: final)
-            kept = true
+            try FileManager.default.moveItem(at: sink.url, to: final)
             items[i].saved = final
             items[i].name = final.lastPathComponent
             if rootName == nil { resultURL = final }
         } catch { throw DriveError.disk(error.localizedDescription) }
+        partials[item.id] = nil
         items[i].received = sink.count
         items[i].size = sink.expected ?? sink.count
         if let c = sink.crc32c { items[i].crc32c = c } else if sink.replaced { items[i].crc32c = nil }
@@ -524,11 +661,11 @@ final class Engine: ObservableObject {
             fraction = Double(n) / Double(todo.count)
             let item = items[i]
             guard let url = item.saved, let onDisk = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value else {
-                items[i].status = .failed("Missing from the folder")
+                reject(i, "Missing from the folder")
                 continue
             }
             if item.ref.kind.exportFormat != nil {
-                items[i].status = onDisk > 0 ? .exported : .failed("Google sent an empty file")
+                if onDisk > 0 { items[i].status = .exported } else { reject(i, "Google sent an empty file") }
                 continue
             }
             // Ask Drive again rather than trusting the earlier answer; fall back to it if Drive won't say.
@@ -537,10 +674,10 @@ final class Engine: ObservableObject {
                 let fresh = try await retrying { try await self.client.info(item.ref) }
                 if fresh.size != nil { truth = fresh }
             } catch is CancellationError { throw CancellationError() } catch {}
-            if truth.size != onDisk { items[i].status = .failed("Size differs from Drive"); continue }
+            if truth.size != onDisk { reject(i, "Size differs from Drive"); continue }
             if let want = truth.crc32c {
                 let got = try await Task.detached(priority: .userInitiated) { try Engine.checksum(url) }.value
-                if got != want { items[i].status = .failed("Contents differ from Drive"); continue }
+                if got != want { reject(i, "Contents differ from Drive"); continue }
             }
             items[i].status = .verified
         }
@@ -553,6 +690,13 @@ final class Engine: ObservableObject {
         if items.count - exports > 0 { parts.append("\(matched) of \(items.count - exports) sizes match Drive") }
         if exports > 0 { parts.append("\(exports) exported by Google") }
         steps[3].detail = parts.isEmpty ? "Nothing to check" : parts.joined(separator: ", ")
+        if bad == 0 { log.info(steps[3].detail) } else { log.warning(steps[3].detail) }
+    }
+
+    private func reject(_ i: Int, _ why: String) {
+        items[i].status = .failed(why)
+        items[i].isBadCopy = true
+        log.error("\(items[i].name) failed its check. \(why)")
     }
 
     nonisolated static func checksum(_ url: URL) throws -> String {
@@ -572,8 +716,10 @@ final class Engine: ObservableObject {
 
 /// Writes one file as it arrives. Used from the network queue, read by the window.
 private final class Sink: @unchecked Sendable {
+    let url: URL
     private let lock = NSLock()
-    private let handle: FileHandle
+    private var handle: FileHandle?
+    private var mustRestart = false
     private var written: Int64 = 0
     private var want: Int64?
     private var stamp: String?
@@ -581,7 +727,21 @@ private final class Sink: @unchecked Sendable {
     private var sum: String?
     private var changed = false
 
-    init(_ handle: FileHandle, expected: Int64?) { self.handle = handle; want = expected }
+    init(_ url: URL, expected: Int64?) { self.url = url; want = expected }
+
+    func open() throws {
+        let files = FileManager.default
+        if written == 0 || !files.fileExists(atPath: url.path) {
+            lock.withLock { written = 0 }
+            guard files.createFile(atPath: url.path, contents: nil) else { throw DriveError.disk("can't write to \(url.deletingLastPathComponent().lastPathComponent)") }
+        }
+        do { handle = try FileHandle(forWritingTo: url) } catch { throw DriveError.disk(error.localizedDescription) }
+    }
+
+    func close() { try? handle?.close(); handle = nil }
+    func synchronize() throws { try handle?.synchronize() }
+    func discard() { close(); try? FileManager.default.removeItem(at: url) }
+    func takeRestart() -> Bool { lock.withLock { defer { mustRestart = false }; return mustRestart } }
 
     var count: Int64 { lock.withLock { written } }
     var expected: Int64? { lock.withLock { want } }
@@ -591,7 +751,7 @@ private final class Sink: @unchecked Sendable {
     var replaced: Bool { lock.withLock { changed } }
 
     func restart(at offset: Int64) throws {
-        do { try handle.truncate(atOffset: UInt64(offset)); try handle.seek(toOffset: UInt64(offset)) }
+        do { try handle?.truncate(atOffset: UInt64(offset)); try handle?.seek(toOffset: UInt64(offset)) }
         catch { throw DriveError.disk(error.localizedDescription) }
         lock.withLock { written = offset }
     }
@@ -600,7 +760,7 @@ private final class Sink: @unchecked Sendable {
         if start > 0, info.size != expected || start > count {
             // The file changed on Drive, so the first part no longer belongs to it.
             try restart(at: 0)
-            lock.withLock { want = info.size; changed = true; stamp = nil }
+            lock.withLock { want = info.size; changed = true; stamp = nil; mustRestart = true }
             throw DriveError.interrupted
         }
         try restart(at: start)
@@ -614,7 +774,25 @@ private final class Sink: @unchecked Sendable {
     }
 
     func write(_ d: Data) throws {
-        do { try handle.write(contentsOf: d) } catch { throw DriveError.disk(error.localizedDescription) }
+        do { try handle?.write(contentsOf: d) } catch { throw DriveError.disk(error.localizedDescription) }
         lock.withLock { written += Int64(d.count) }
     }
+}
+
+/// Knows whether the Mac has a network connection at all.
+final class Connection: @unchecked Sendable {
+    static let shared = Connection()
+    private let monitor = NWPathMonitor()
+    private let lock = NSLock()
+    private var online = true
+
+    private init() {
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self = self else { return }
+            self.lock.withLock { self.online = path.status != .unsatisfied }
+        }
+        monitor.start(queue: DispatchQueue(label: "connection"))
+    }
+
+    func isOnline() -> Bool { lock.withLock { online } }
 }

@@ -2,6 +2,14 @@
 
 Versions follow `major.minor.patch`: patch for fixes, minor for new features, major for big changes.
 
+## 1.3.0
+
+- **Recent downloads:** click the arrow in the link field to see your last 3 downloads. Choosing one fills in the link, the folder and the booster setting.
+- **Continue where you left off:** after Stop, after quitting, or after a restart, SwiftD skips the files you already have and continues the rest, even from the middle of a file. For a finished download, it can fetch only what is new or changed on Drive.
+- **Elapsed time:** shown beside the time left. It doesn't count pauses.
+- **Stop** now keeps unfinished files, hidden in the download folder, so that you can continue. They're removed when the download finishes, when it drops off the recent list, or when you clear the list.
+- "Scrolling" is now "Scanning".
+
 ## 1.2.0
 
 - **Speed booster:** download up to 8 files at once. Drag the pointer before you start or while paused. In our tests with Google Drive, a folder of 51 tiny files took 3 seconds instead of 23, and large videos downloaded about 45% faster with 4 at once. Your results depend on your internet connection.

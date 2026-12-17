@@ -32,6 +32,8 @@ struct FileItem: Identifiable {
     var retries = 0
     /// Saved, but it did not match Drive.
     var isBadCopy = false
+    /// Saved by an earlier run, so it is never deleted, even if it no longer matches.
+    var isEarlier = false
     var saved: URL?
 }
 
@@ -55,6 +57,10 @@ final class Engine: ObservableObject {
     @Published private(set) var current: Int?
     @Published private(set) var headline = "Ready"
     @Published private(set) var subline = "Paste a Drive link to begin."
+    /// Such as "About 2 min left", while that can be worked out.
+    @Published private(set) var remaining: String?
+    /// Working time in seconds, without pauses.
+    @Published private(set) var elapsed: Double = 0
     @Published private(set) var fraction: Double?
     @Published private(set) var errorText: String?
     @Published private(set) var resultURL: URL?
@@ -84,6 +90,15 @@ final class Engine: ObservableObject {
     static let limits = 1...8
     @Published private(set) var limit: Int
     private let defaults: UserDefaults
+    private let recents: Recents?
+    private var link = ""
+    private var record: RecentDownload?
+    private var isContinuing = false
+    private var canRemember = false
+    private var newlySaved = 0
+    private var clockStart: TimeInterval?
+    private var clockBase: Double = 0
+    private var lastRemembered: TimeInterval = 0
     private var workers: [Int: Task<Void, Never>] = [:]
     private var transfers: [Int: Task<Void, Error>] = [:]
     private var fatal: Error?
@@ -94,12 +109,13 @@ final class Engine: ObservableObject {
     private var busyLevel = 0
     private var strikes: [UUID: Int] = [:]
 
-    init(client: DriveClient = DriveClient(), usesScrolling: Bool = true, log: AppLog? = nil,
+    init(client: DriveClient = DriveClient(), usesScrolling: Bool = true, log: AppLog? = nil, recents: Recents? = nil,
          retryDelays: [Double] = [5, 15], busyDelays: [Double] = [10, 20, 40, 60],
          defaults: UserDefaults = .standard, isOnline: @escaping () -> Bool = Connection.shared.isOnline) {
         self.client = client
         self.usesScrolling = usesScrolling
         self.log = log ?? .shared
+        self.recents = recents
         self.retryDelays = retryDelays
         self.busyDelays = busyDelays
         self.defaults = defaults
@@ -144,18 +160,27 @@ final class Engine: ObservableObject {
 
     // MARK: Controls
 
-    func start(link: String, destination: URL) {
+    /// `continuing` picks up an earlier download: what it saved stays, and only the rest is fetched.
+    func start(link: String, destination: URL, continuing earlier: RecentDownload? = nil) {
         guard !isRunning else { return }
         reset()
         self.destination = destination
+        self.link = link
+        if let earlier = earlier {
+            isContinuing = true
+            record = earlier
+            clockBase = earlier.elapsed
+            elapsed = earlier.elapsed
+        }
         launch { [self] in
             begin(0, "Reading the link")
             let given = try parseLink(link)
-            log.info("Download started, link \(shortLink(given)), saving to \(shortPath(destination))")
+            log.info("\(isContinuing ? "Continuing" : "Download started"), link \(shortLink(given)), saving to \(shortPath(destination))")
             let ref = try await retrying { try await self.client.resolve(given) }
             if ref.kind == .folder { try await walk(ref, path: [], title: nil) }
             else { items.append(FileItem(name: "File", ref: ref, path: [])) }
             finishFinding()
+            reconcile(ref)
             try await measure()
             try await downloadAndVerify()
         }
@@ -175,10 +200,11 @@ final class Engine: ObservableObject {
     /// Clears a failed file so that it can be downloaded again.
     private func makeReady(_ i: Int) {
         // This copy was saved by SwiftD and is known to be bad.
-        if let bad = items[i].saved { try? FileManager.default.removeItem(at: bad) }
+        if let bad = items[i].saved, !items[i].isEarlier { try? FileManager.default.removeItem(at: bad) }
+        items[i].isEarlier = false
         items[i].saved = nil
         items[i].isBadCopy = false
-        items[i].received = 0
+        items[i].received = partials[items[i].id]?.count ?? 0
         items[i].size = nil
         items[i].status = .waiting
     }
@@ -212,6 +238,8 @@ final class Engine: ObservableObject {
         for i in workers.keys where items[i].status == .downloading { items[i].status = .paused }
         transfers.values.forEach { $0.cancel() }
         log.info("Paused")
+        stopClock()
+        remaining = nil
         beforePause = subline
         subline = "Paused. Resume carries on from here."
         keepAwake(false)
@@ -220,6 +248,7 @@ final class Engine: ObservableObject {
     func resume() {
         guard isRunning, isPaused else { return }
         isPaused = false
+        startClock()
         log.info("Resumed, \(limit) \(limit == 1 ? "file" : "files") at once")
         speeds = []
         arrange()
@@ -253,6 +282,8 @@ final class Engine: ObservableObject {
 
     private func reset() {
         phase = .idle
+        partials = [:]; record = nil; isContinuing = false; canRemember = false; newlySaved = 0
+        clockStart = nil; clockBase = 0; elapsed = 0; remaining = nil
         items = []; steps = Engine.freshSteps; current = nil; fraction = nil; errorText = nil; resultURL = nil
         headline = "Ready"; subline = "Paste a Drive link to begin."
         throttled = nil; busyUntil = .distantPast; busyLevel = 0; strikes = [:]; offline = false
@@ -264,7 +295,15 @@ final class Engine: ObservableObject {
         isPaused = false
         isStopping = false
         keepAwake(true)
+        startClock()
+        let clock = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                self?.tick()
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+        }
         job = Task {
+            defer { clock.cancel() }
             do {
                 try await work()
                 conclude()
@@ -291,8 +330,14 @@ final class Engine: ObservableObject {
                     items[i].received = 0
                 }
             }
-            for s in partials.values { s.discard() }
-            partials = [:]
+            stopClock()
+            remaining = nil
+            // Unfinished parts stay for later if the download is remembered; otherwise there is no way back to them.
+            if recents == nil || phase == .finished && failedIndices.isEmpty {
+                for s in partials.values { s.discard() }
+                partials = [:]
+            }
+            remember()
             isPaused = false
             isStopping = false
             keepAwake(false)
@@ -301,11 +346,11 @@ final class Engine: ObservableObject {
 
     private func showStopped() {
         headline = "Stopped"
-        subline = savedCount == 0 ? "No files were saved." : "\(count(savedCount)) saved. The rest were not downloaded."
+        subline = savedCount == 0 ? "No files were saved." : "\(count(savedCount)) saved. " + (recents == nil ? "The rest were not downloaded." : "You can continue any time.")
     }
 
     private func conclude() {
-        defer { if bad() == 0 { log.info("\(headline). \(subline)") } else { log.warning("\(headline). \(subline)") } }
+        defer { if bad() == 0 { log.info("\(headline). \(subline). Took \(formatTime(elapsed))") } else { log.warning("\(headline). \(subline) Took \(formatTime(elapsed))") } }
         phase = .finished
         current = failedIndices.first
         let bytes = items.filter { $0.status.isSaved }.reduce(Int64(0)) { $0 + $1.received }
@@ -318,6 +363,10 @@ final class Engine: ObservableObject {
             headline = "This folder is empty"
             subline = "There was nothing to download."
             fraction = nil
+        } else if bad == 0, isContinuing, newlySaved == 0 {
+            headline = "Already up to date"
+            subline = "\(count(items.count)), nothing new to download"
+            fraction = 1
         } else if bad == 0 {
             headline = "Download complete"
             subline = "\(count(items.count)), \(formatBytes(bytes)), none failed"
@@ -326,6 +375,102 @@ final class Engine: ObservableObject {
             headline = "\(count(bad)) failed"
             subline = "\(savedCount) of \(items.count) saved, \(formatBytes(bytes)). " + (retryableCount > 0 ? "Retry downloads only what failed." : "See the list for the reason.")
             fraction = Double(savedCount) / Double(items.count)
+        }
+    }
+
+    // MARK: Time taken
+
+    private func startClock() { clockStart = ProcessInfo.processInfo.systemUptime }
+
+    private func stopClock() {
+        guard let c = clockStart else { return }
+        clockBase += ProcessInfo.processInfo.systemUptime - c
+        clockStart = nil
+        elapsed = clockBase
+    }
+
+    private func tick() {
+        guard let c = clockStart else { return }
+        elapsed = clockBase + ProcessInfo.processInfo.systemUptime - c
+        // Often enough that little is lost if the Mac or the app stops suddenly.
+        if steps[2].state == .active || steps[3].state == .active, ProcessInfo.processInfo.systemUptime - lastRemembered > 2 { remember() }
+    }
+
+    // MARK: Continuing later
+
+    /// Matches what Drive has now with what an earlier run saved.
+    private func reconcile(_ ref: DriveRef) {
+        let files = FileManager.default
+        func key(_ id: String, _ path: [String]) -> String { ([id] + path).joined(separator: "/") }
+        if isContinuing, let old = record {
+            let exists = files.fileExists(atPath: old.root)
+            if exists { root = old.rootURL; if old.isFolder { resultURL = root } }
+            let saved = Dictionary(old.files.map { (key($0.id, $0.path), $0) }, uniquingKeysWith: { a, _ in a })
+            let parts = Dictionary(old.parts.map { (key($0.id, $0.path), $0) }, uniquingKeysWith: { a, _ in a })
+            for i in items.indices where exists && items[i].status == .waiting {
+                let k = key(items[i].ref.id, items[i].path)
+                if let f = saved[k] {
+                    let url = old.url(f.path, f.name)
+                    let onDisk = (try? files.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value
+                    // A file that was changed or removed here is downloaded again; a changed one is left alone.
+                    guard onDisk == f.size else { continue }
+                    items[i].name = f.name
+                    items[i].saved = url
+                    items[i].isEarlier = true
+                    items[i].size = f.size
+                    items[i].received = f.size
+                    items[i].crc32c = f.crc32c
+                    items[i].modified = f.modified
+                    items[i].status = items[i].ref.kind.exportFormat != nil ? .exported : f.checked ? .verified : .downloaded
+                    if !old.isFolder { resultURL = url }
+                } else if let p = parts[k], p.modified != nil {
+                    let url = old.url(p.path, p.file)
+                    guard let n = (try? files.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value, n > 0, n <= p.size ?? .max else { continue }
+                    partials[items[i].id] = Sink(url, expected: p.size, count: n, modified: p.modified, crc32c: p.crc32c)
+                    items[i].received = n
+                }
+            }
+            log.info("\(count(savedCount)) already saved, \(partials.count) part-finished")
+        } else {
+            record = RecentDownload(link: link, driveID: (try? parseLink(link))?.id ?? ref.id, title: rootName ?? "", destination: destination.path,
+                                    root: "", isFolder: rootName != nil, limit: limit, total: 0)
+        }
+        canRemember = true
+    }
+
+    /// Writes down where this download stands, so that it can be continued.
+    private func remember() {
+        lastRemembered = ProcessInfo.processInfo.systemUptime
+        guard let recents = recents, canRemember, var r = record, let root = root, !items.isEmpty else { return }
+        r.root = root.path
+        r.limit = limit
+        r.date = Date()
+        r.elapsed = elapsed
+        r.total = items.count
+        if !r.isFolder { r.title = items[0].name }
+        r.files = items.compactMap { i in
+            guard i.status.isSaved, let u = i.saved else { return nil }
+            return .init(id: i.ref.id, path: i.path, name: u.lastPathComponent, size: i.received, crc32c: i.crc32c, modified: i.modified,
+                         checked: i.status == .verified || i.status == .exported)
+        }
+        r.parts = items.compactMap { i in
+            partials[i.id].map { .init(id: i.ref.id, path: i.path, file: $0.url.lastPathComponent, size: $0.expected, crc32c: $0.crc32c, modified: $0.modified ?? i.modified) }
+        }
+        r.isFinished = phase == .finished && failedIndices.isEmpty
+        record = r
+        recents.save(r)
+    }
+
+    /// Shows how far an earlier download got, before it is continued.
+    func show(_ r: RecentDownload) {
+        guard !isRunning else { return }
+        reset()
+        headline = r.title
+        elapsed = r.elapsed
+        switch r.state {
+        case .unfinished: fraction = Double(r.files.count) / Double(max(1, r.total)); subline = "Stopped with \(r.files.count) of \(r.total) saved"
+        case .finished: fraction = 1; subline = "Finished"
+        case .missing: fraction = 0; subline = "Nothing saved at the moment"
         }
     }
 
@@ -399,9 +544,9 @@ final class Engine: ObservableObject {
         // Drive's page shows about 50 items at a time, so scroll it to the end to prove nothing is missing.
         if usesScrolling, (listError as? DriveError) != .noAccess, isRoot || listing == nil || refs.count >= 50 {
             let base = items.count
-            steps[0].detail = "Scrolling to the end of the folder"
+            steps[0].detail = "Scanning the folder"
             let outcome = try await FolderScroller().scroll(ref, expected: listing.map { $0.items.count }, checkpoint: checkpoint) { n in
-                self.steps[0].detail = "Scrolling, \(base + n) found so far"
+                self.steps[0].detail = "Scanning the folder, \(base + n) files found so far"
             }
             if case .reachedEnd(let found) = outcome, listing != nil || !found.isEmpty {
                 let onPage = Set(found.map(\.id)), listed = Set(refs.compactMap { $0.ref?.id })
@@ -440,7 +585,7 @@ final class Engine: ObservableObject {
                 log.error("\(name) couldn't be opened. \(error.localizedDescription)")
                 items.append(FileItem(name: name, ref: found, path: path, status: .failed(error.localizedDescription)))
             }
-            steps[0].detail = "\(items.count) found so far"
+            steps[0].detail = "Scanning the folder, \(items.count) files found so far"
         }
         for (name, sub) in subfolders {
             var unique = safeName(name), n = 1
@@ -454,7 +599,7 @@ final class Engine: ObservableObject {
     private func finishFinding() {
         steps[0].state = .done
         let isFolder = rootName != nil
-        let end = !isFolder || !usesScrolling ? "" : scrollConfirmed ? ", end of folder reached" : ", but scrolling couldn't confirm the count"
+        let end = !isFolder || !usesScrolling ? "" : scrollConfirmed ? ", end of folder reached" : ", but a full scan couldn't confirm it"
         steps[0].detail = "\(count(items.count)) found" + end
         if scrollConfirmed { log.info(steps[0].detail) } else { log.warning(steps[0].detail) }
     }
@@ -463,7 +608,7 @@ final class Engine: ObservableObject {
 
     private func measure() async throws {
         begin(1, "Reading file sizes")
-        let todo = items.indices.filter { items[$0].status == .waiting && items[$0].ref.kind.exportFormat == nil }
+        let todo = items.indices.filter { (items[$0].status == .waiting || items[$0].isEarlier) && items[$0].ref.kind.exportFormat == nil }
         var done = 0, next = 0
         try await withThrowingTaskGroup(of: (Int, Result<RemoteInfo, Error>).self) { @MainActor group in
             @MainActor func add() async throws {
@@ -480,6 +625,20 @@ final class Engine: ObservableObject {
             for _ in 0..<max(4, limit) { try await add() }
             while let (i, result) = try await group.next() {
                 switch result {
+                case .success(let info) where items[i].isEarlier:
+                    // Saved before. Fetch it again only if Drive has a different version now.
+                    if info.size != items[i].size || items[i].modified != nil && info.modified != nil && info.modified != items[i].modified {
+                        log.info("\(items[i].name) has changed on Drive since it was saved")
+                        items[i].saved = nil
+                        items[i].isEarlier = false
+                        items[i].received = 0
+                        items[i].size = info.size
+                        items[i].modified = info.modified
+                        items[i].crc32c = nil
+                        items[i].status = .waiting
+                        if let n = info.name { items[i].name = n }
+                    }
+                case .failure where items[i].isEarlier: break
                 case .success(let info):
                     if let n = info.name { items[i].name = n }
                     items[i].size = info.size
@@ -496,14 +655,14 @@ final class Engine: ObservableObject {
                 try await add()
             }
         }
-        let need = items.filter { $0.status == .waiting }.reduce(Int64(0)) { $0 + ($1.size ?? 0) }
+        let need = items.filter { $0.status == .waiting }.reduce(Int64(0)) { $0 + max(0, ($1.size ?? 0) - $1.received) }
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
         let values = try? destination.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
         // External and network disks report 0 for the first figure.
         let free = max(values?.volumeAvailableCapacityForImportantUsage ?? 0, Int64(values?.volumeAvailableCapacity ?? 0))
         if free > 0, need + 50 << 20 > free { throw DriveError.tooBig(need: need, free: free) }
         steps[1].state = .done
-        steps[1].detail = (need == 0 && todo.isEmpty ? "Google sets the size on export" : "\(formatBytes(need)) needed") + (free > 0 ? ", \(formatBytes(free)) free" : "")
+        steps[1].detail = !items.contains { $0.status == .waiting } ? "Nothing to download" : (need == 0 && todo.isEmpty ? "Google sets the size on export" : "\(formatBytes(need)) needed") + (free > 0 ? ", \(formatBytes(free)) free" : "")
         log.info(steps[1].detail)
     }
 
@@ -529,7 +688,7 @@ final class Engine: ObservableObject {
         speeds = []
         fatal = nil
         if !items.isEmpty { try prepareFolders() }
-        log.info("Downloading up to \(limit) \(limit == 1 ? "file" : "files") at once")
+        if !todo.isEmpty { log.info("Downloading up to \(limit) \(limit == 1 ? "file" : "files") at once") }
         let ticker = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 self?.report()
@@ -544,6 +703,7 @@ final class Engine: ObservableObject {
             throw error
         }
         current = nil
+        remaining = nil
         let bad = failedIndices.count
         steps[2].state = bad == 0 ? .done : .failed
         steps[2].detail = "\(count(savedCount)) saved" + (bad == 0 ? "" : ", \(bad) failed")
@@ -602,6 +762,7 @@ final class Engine: ObservableObject {
         do {
             try await fetch(i)
             items[i].status = .downloaded
+            newlySaved += 1
             log.info("\(items[i].name) downloaded, \(formatBytes(items[i].received)) in \(max(1, Int(Date().timeIntervalSince(began).rounded()))) s")
         } catch {
             let sink = partials[items[i].id], id = items[i].id
@@ -626,8 +787,12 @@ final class Engine: ObservableObject {
                 log.warning("\(items[i].name) \(tried) at \(formatBytes(items[i].received)), will retry later. \(why) \(reply)")
                 return
             }
-            sink?.discard()
-            partials[id] = nil
+            var useful = e?.isTemporary == true
+            if case .quota = e { useful = true }
+            if recents == nil || !useful || sink?.count == 0 {
+                sink?.discard()
+                partials[id] = nil
+            }
             items[i].received = 0
             items[i].status = .failed(why)
             if e == .notDownloadable { items[i].canRetry = false }
@@ -667,14 +832,14 @@ final class Engine: ObservableObject {
             if items[i].received != got { items[i].received = got }
         }
         var done: Int64 = 0, expected: Int64 = 0, finished = 0, known = false
-        for k in todo {
+        for k in items.indices {
             if items[k].status.isSaved { finished += 1 }
             guard !items[k].status.isFailed else { continue }
             if items[k].size != nil { known = true }
             done += items[k].received
             expected += items[k].size ?? items[k].received
         }
-        fraction = known && expected > 0 ? min(1, Double(done) / Double(expected)) : Double(finished) / Double(max(1, todo.count))
+        fraction = known && expected > 0 ? min(1, Double(done) / Double(expected)) : Double(finished) / Double(max(1, items.count))
         let title = known ? "\(formatBytes(done)) of \(formatBytes(expected))" : "\(formatBytes(done)) so far"
         if headline != title { headline = title }
         let detail: String
@@ -692,22 +857,23 @@ final class Engine: ObservableObject {
         speeds.removeAll { now - $0.time > 8 }
         guard let first = speeds.first, now - first.time > 1 else { return }
         let rate = Double(done - first.bytes) / (now - first.time)
-        var text: String
+        var text: String, left: String?
         if rate < 1 { text = throttled != nil ? "Google is busy. Waiting a moment…" : "Waiting for Google Drive…" }
         else {
             text = "\(formatBytes(Int64(rate)))/s"
-            if known { text += ", " + timeLeft(Double(expected - done) / rate) }
+            if known { left = timeLeft(Double(expected - done) / rate) }
             if let t = throttled { text += ". Google is busy, so \(t) at once for now" }
         }
         let later = waitingForRetry
         if later > 0 { text += ". \(count(later)) will be retried." }
         if subline != text { subline = text }
+        if remaining != left { remaining = left }
     }
 
     private func timeLeft(_ s: Double) -> String {
-        if s < 60 { return "less than a minute left" }
+        if s < 60 { return "Less than a minute left" }
         let m = Int((s / 60).rounded())
-        return m < 60 ? "about \(m) min left" : "about \(m / 60) h \(m % 60) min left"
+        return m < 60 ? "About \(m) min left" : "About \(m / 60) h \(m % 60) min left"
     }
 
     /// Downloads one file, continuing from the last byte after a pause, or on a retry after a dropped connection.
@@ -716,7 +882,7 @@ final class Engine: ObservableObject {
         let folder = rootName == nil ? root! : item.path.reduce(root!) { $0.appendingPathComponent($1) }
         var name = safeName(item.name)
         if let ext = item.ref.kind.exportFormat, !name.lowercased().hasSuffix("." + ext) { name += "." + ext }
-        let sink = partials[item.id] ?? Sink(freeURL(folder.appendingPathComponent(name + ".part")), expected: item.size)
+        let sink = partials[item.id] ?? Sink(freeURL(folder.appendingPathComponent("." + name + RecentDownload.partSuffix)), expected: item.size)
         partials[item.id] = sink
         try sink.open()
         defer {
@@ -848,7 +1014,13 @@ private final class Sink: @unchecked Sendable {
     private var sum: String?
     private var changed = false
 
-    init(_ url: URL, expected: Int64?) { self.url = url; want = expected }
+    init(_ url: URL, expected: Int64?, count: Int64 = 0, modified: String? = nil, crc32c: String? = nil) {
+        self.url = url
+        want = expected
+        written = count
+        stamp = modified
+        sum = crc32c
+    }
 
     func open() throws {
         let files = FileManager.default

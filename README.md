@@ -48,14 +48,28 @@ shasum -a 256 ~/Downloads/SwiftD-*.dmg
 2. Choose where to save.
 3. Click **Start download**.
 
-You can pause, resume or stop at any time. Stopping keeps the files that are finished.
+You can pause, resume or stop at any time. Stopping keeps what you have, so you can continue later.
 
 | Step | What happens |
 |---|---|
-| Find files | Reads the folder and scrolls it to the very end |
+| Find files | Scans the folder to the very end |
 | Check space | Adds up the sizes and checks your disk has room |
 | Download | Saves the files without overwriting anything |
 | Verify | Compares every file with Drive |
+
+### Continue a download
+
+Click the arrow in the link field to see your last 3 downloads, then choose one. Pasting a link you used before works too.
+
+| Download | What SwiftD offers |
+|---|---|
+| Unfinished | **Continue** downloads only what is left, or **Start over** in a new folder |
+| Finished | **Check for new files** downloads only what is new or changed on Drive |
+| Files moved or deleted | **Download again** |
+
+SwiftD never deletes or overwrites your finished files. If one has changed, the new copy is saved beside it.
+
+To continue later, SwiftD keeps the full Drive links of these downloads in `~/Library/Application Support/SwiftD/Recent.json`, which only your Mac account can read, and hidden unfinished files in the download folder. **Clear recent downloads** removes both.
 
 ### Speed booster
 

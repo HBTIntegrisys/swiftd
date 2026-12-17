@@ -6,7 +6,7 @@ struct SwiftDApp: App {
 
     var body: some Scene {
         Window("SwiftD", id: "main") {
-            ContentView(engine: delegate.engine, updater: delegate.updater)
+            ContentView(engine: delegate.engine, updater: delegate.updater, recents: .shared)
         }
         .defaultSize(width: 660, height: 900)
         .commands {
@@ -23,7 +23,7 @@ struct SwiftDApp: App {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    let engine = Engine()
+    let engine = Engine(recents: .shared)
     let updater = Updater()
 
     func applicationDidFinishLaunching(_ n: Notification) {
@@ -44,7 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard engine.isRunning else { return .terminateNow }
         let alert = NSAlert()
         alert.messageText = "Stop the download and quit?"
-        alert.informativeText = "Finished files stay in your folder. The unfinished one is removed."
+        alert.informativeText = "Finished files stay in your folder. You can continue later from the arrow in the link field."
         alert.addButton(withTitle: "Stop and quit")
         alert.addButton(withTitle: "Keep downloading")
         guard alert.runModal() == .alertFirstButtonReturn else {

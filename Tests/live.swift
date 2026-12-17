@@ -6,7 +6,7 @@ import AppKit
     defer { try? FileManager.default.removeItem(at: dir) }
     e.setLimit(1)
     e.start(link: link, destination: dir)
-    _ = await wait(60) { e.steps[0].detail.hasPrefix("Scrolling,") }
+    _ = await wait(60) { e.steps[0].detail.hasPrefix("Scanning the folder, ") }
     print("   ", e.steps[0].detail)
     e.pause(); try? await Task.sleep(nanoseconds: 1_500_000_000)
     check(e.isPaused && e.steps[0].state == .active, "paused while scrolling"); e.resume()

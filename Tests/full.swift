@@ -12,3 +12,16 @@ import Foundation
         try? FileManager.default.removeItem(at: dir)
     }
 }
+
+/// Real folder: download it, then continue it as a finished download.
+@MainActor func again(_ link: String) async {
+    let dir = tempDir(), recents = Recents(file: tempDir().appendingPathComponent("Recent.json"))
+    for _ in 0..<2 {
+        let e = Engine(log: AppLog(directory: tempDir()), recents: recents, defaults: testDefaults)
+        e.start(link: link, destination: dir, continuing: recents.items.first)
+        _ = await wait(200) { !e.isRunning }
+        print("   ", e.headline, "|", e.subline, "|", e.steps.map(\.detail), formatTime(e.elapsed))
+        check(e.failedIndices.isEmpty && e.savedCount == e.items.count && recents.items.first?.state == .finished, "fine")
+    }
+    print("   ", tree(dir).count, "entries"); try? FileManager.default.removeItem(at: dir)
+}

@@ -3,12 +3,17 @@ import SwiftUI
 struct ContentView: View {
     @ObservedObject var engine: Engine
     @ObservedObject var updater: Updater
+    @ObservedObject var recents: Recents
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openURL) private var openURL
     @AppStorage("destination") private var destinationPath = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0].path
     @State var link = ""
     @State private var linkError: String?
     @State private var follow = true
+    @State private var showsRecent = false
+    @State var offer: RecentDownload?
+    /// What to go back to on "Not now".
+    @State private var earlierDestination: String?
 
     private var destination: URL { URL(fileURLWithPath: destinationPath) }
 
@@ -36,6 +41,9 @@ struct ContentView: View {
             }
         }
         .task { await updater.checkDaily() }
+        .onChange(of: engine.phase) { phase in
+            if phase == .stopped || phase == .couldNotStart { offer = recents.match(link) }
+        }
     }
 
     // MARK: Updates
@@ -80,11 +88,25 @@ struct ContentView: View {
     private var form: some View {
         VStack(alignment: .leading, spacing: 10) {
             row("Link") {
-                TextField("Link", text: $link, prompt: Text("https://drive.google.com/drive/folders/…"))
-                    .labelsHidden()
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit(start)
-                    .onChange(of: link) { _ in linkError = nil }
+                HStack(spacing: 4) {
+                    TextField("Link", text: $link, prompt: Text("https://drive.google.com/drive/folders/…"))
+                        .labelsHidden()
+                        .textFieldStyle(.plain)
+                        .onSubmit { if let o = offer, o.state != .missing { proceed(o) } else { start() } }
+                        .onChange(of: link) { _ in linkChanged() }
+                    Button { showsRecent.toggle() } label: {
+                        Image(systemName: "chevron.down").fontWeight(.semibold).frame(width: 26, height: 20).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Recent downloads")
+                    .accessibilityLabel("Recent downloads")
+                    .popover(isPresented: $showsRecent, arrowEdge: .bottom) {
+                        RecentMenu(recents: recents) { showsRecent = false; select($0) }
+                    }
+                }
+                .padding(.leading, 8).padding(.trailing, 3).frame(height: 26)
+                .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.primary.opacity(0.18)))
                 PaddedButton("Paste") {
                     if let s = NSPasteboard.general.string(forType: .string) { link = s.trimmingCharacters(in: .whitespacesAndNewlines) }
                 }
@@ -95,11 +117,22 @@ struct ContentView: View {
                 row("") { Text(e).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true) }
             }
             row("Save to") {
-                Label(shortPath, systemImage: "folder").lineLimit(1).truncationMode(.head).help(destinationPath)
+                Label(folderTrail(destinationPath), systemImage: "folder").lineLimit(1).truncationMode(.head).help(destinationPath)
                 Spacer(minLength: 8)
                 PaddedButton("Choose folder", action: choose).disabled(engine.isRunning).fixedSize()
             }
-            row("") { buttons.fixedSize() }.controlSize(.large).padding(.top, 4)
+            if let o = offer, !engine.isRunning {
+                row("") {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(o.question.title).fontWeight(.semibold)
+                        Text(o.question.text).fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.12)))
+                }
+            }
+            row("") { HStack(spacing: 8) { if let o = offer, !engine.isRunning { offerButtons(o) } else { buttons } }.fixedSize() }.controlSize(.large).padding(.top, 4)
         }
     }
 
@@ -108,6 +141,59 @@ struct ContentView: View {
             Text(label).foregroundStyle(.secondary).frame(width: 56, alignment: .leading)
             content()
         }
+    }
+
+    // MARK: Recent downloads
+
+    @ViewBuilder private func offerButtons(_ o: RecentDownload) -> some View {
+        switch o.state {
+        case .unfinished:
+            PaddedButton("Continue") { proceed(o) }.buttonStyle(.borderedProminent).disabled(isUpdating)
+            PaddedButton("Start over", action: start).disabled(isUpdating)
+        case .finished:
+            PaddedButton(o.isFolder ? "Check for new files" : "Check for changes") { proceed(o) }.buttonStyle(.borderedProminent).disabled(isUpdating)
+            PaddedButton("Download again", action: start).disabled(isUpdating)
+        case .missing:
+            PaddedButton("Download again", action: start).buttonStyle(.borderedProminent).disabled(isUpdating)
+        }
+        PaddedButton("Not now") {
+            if let d = earlierDestination { destinationPath = d }
+            earlierDestination = nil
+            offer = nil
+            link = ""
+            engine.clear()
+        }
+    }
+
+    private func select(_ r: RecentDownload) {
+        guard !engine.isRunning else { return }
+        if earlierDestination == nil { earlierDestination = destinationPath }
+        destinationPath = r.destination
+        engine.setLimit(r.limit)
+        engine.show(r)
+        linkError = nil
+        offer = r
+        if link != r.link { link = r.link }
+    }
+
+    /// Pasting a link that was used before brings up the same question as choosing it from the list.
+    private func linkChanged() {
+        linkError = nil
+        guard !engine.isRunning, offer?.link != link else { return }
+        if let r = recents.match(link) { select(r) } else if offer != nil {
+            offer = nil
+            if let d = earlierDestination { destinationPath = d }
+            earlierDestination = nil
+            engine.clear()
+        }
+    }
+
+    private func proceed(_ r: RecentDownload) {
+        guard !engine.isRunning, !isUpdating else { return }
+        offer = nil
+        earlierDestination = nil
+        follow = true
+        engine.start(link: link, destination: URL(fileURLWithPath: r.destination), continuing: r)
     }
 
     @ViewBuilder private var buttons: some View {
@@ -136,13 +222,6 @@ struct ContentView: View {
         }
     }
 
-    private var shortPath: String {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let inHome = destinationPath.hasPrefix(home + "/")
-        let parts = (inHome ? String(destinationPath.dropFirst(home.count)) : destinationPath).split(separator: "/")
-        return parts.isEmpty ? destinationPath : parts.joined(separator: " › ")
-    }
-
     private func start() {
         guard !engine.isRunning, !isUpdating, engine.phase != .finished || !link.isEmpty else { return }
         do { _ = try parseLink(link) } catch {
@@ -150,6 +229,8 @@ struct ContentView: View {
             return
         }
         linkError = nil
+        offer = nil
+        earlierDestination = nil
         follow = true
         engine.start(link: link, destination: destination)
     }
@@ -210,13 +291,23 @@ struct ContentView: View {
             }
             ProgressBar(value: engine.fraction ?? 0, color: barColor)
                 .accessibilityLabel("Overall progress")
-            Text(engine.subline).font(.callout).foregroundStyle(.secondary).lineLimit(2)
+            HStack(alignment: .firstTextBaseline, spacing: 18) {
+                Text(engine.subline).lineLimit(2)
+                if engine.elapsed >= 1 {
+                    Label((engine.isRunning ? "Elapsed " : engine.phase == .finished ? "Took " : "So far ") + formatTime(engine.elapsed), systemImage: "clock")
+                        .labelStyle(TightLabel()).fixedSize()
+                }
+                if let left = engine.remaining { Text(left).fixedSize() }
+                Spacer(minLength: 0)
+            }
+            .font(.callout).foregroundStyle(.secondary)
         }
         .monospacedDigit()
     }
 
     private var barColor: Color {
         if engine.isPaused || (engine.phase == .finished && !engine.failedIndices.isEmpty) { return .orange }
+        if let o = offer, !engine.isRunning { return o.state == .finished ? .green : .orange }
         return engine.phase == .finished ? .green : .accentColor
     }
 
@@ -236,7 +327,7 @@ struct ContentView: View {
 
     @ViewBuilder private var fileList: some View {
         if engine.items.isEmpty {
-            Text(engine.isRunning ? "Reading the folder list…" : "Files appear here once the link is checked")
+            Text(engine.isRunning ? "Scanning the folder…" : "Files appear here once the link is checked")
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
@@ -264,6 +355,10 @@ struct ContentView: View {
         guard follow, let c = engine.current, engine.items.indices.contains(c) else { return }
         proxy.scrollTo(engine.items[c].id, anchor: .center)
     }
+}
+
+private struct TightLabel: LabelStyle {
+    func makeBody(configuration c: Configuration) -> some View { HStack(spacing: 4) { c.icon; c.title } }
 }
 
 struct PaddedButton: View {

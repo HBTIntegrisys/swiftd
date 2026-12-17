@@ -99,6 +99,12 @@ func formatBytes(_ n: Int64) -> String {
     return String(format: v < 100 ? "%.1f GB" : "%.0f GB", v)
 }
 
+/// 1:24, or 1:04:09 after an hour.
+func formatTime(_ seconds: Double) -> String {
+    let s = Int(seconds), h = s / 3600
+    return h > 0 ? String(format: "%d:%02d:%02d", h, s / 60 % 60, s % 60) : String(format: "%d:%02d", s / 60, s % 60)
+}
+
 func firstMatch(_ pattern: String, _ text: String, _ options: NSRegularExpression.Options = []) -> [String]? {
     allMatches(pattern, text, options, limit: 1).first
 }

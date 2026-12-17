@@ -184,6 +184,7 @@ let testDefaults = UserDefaults(suiteName: "ddtest")!
     check(e.phase == .finished && e.headline == "This folder is empty", "empty folder")
     await newIn110(engine, log)
     await newIn120(engine, log)
+    await newIn130(client, log)
 }
 
 let app = NSApplication.shared
@@ -191,7 +192,7 @@ app.setActivationPolicy(.accessory)
 setvbuf(stdout, nil, _IONBF, 0)
 Task { @MainActor in
     let args = CommandLine.arguments
-    if args.count > 3, args[1] == "hold" { await liveHold(args[2], URL(fileURLWithPath: args[3])) } else if args.count > 3, args[1] == "speed" { await speed(args[2], Double(args[3])!) } else if args.count > 2, args[1] == "update" { await realUpdate(URL(fileURLWithPath: args[2]), args.count > 3) } else if args.count > 2, args[1] == "full" { await full(Array(args.dropFirst(2))) } else if args.count > 3, args[1] == "ui" { await pictures(args[2], URL(fileURLWithPath: args[3])) } else if args.count > 3, args[1] == "live" { await live(args[2], URL(fileURLWithPath: args[3])) } else { await offline() }
+    if args.count > 2, args[1] == "again" { await again(args[2]) } else if args.count > 3, args[1] == "hold" { await liveHold(args[2], URL(fileURLWithPath: args[3])) } else if args.count > 3, args[1] == "speed" { await speed(args[2], Double(args[3])!) } else if args.count > 2, args[1] == "update" { await realUpdate(URL(fileURLWithPath: args[2]), args.count > 3) } else if args.count > 2, args[1] == "full" { await full(Array(args.dropFirst(2))) } else if args.count > 3, args[1] == "ui" { await pictures(args[2], URL(fileURLWithPath: args[3])) } else if args.count > 3, args[1] == "live" { await live(args[2], URL(fileURLWithPath: args[3])) } else { await offline() }
     print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
     exit(failures == 0 ? 0 : 1)
 }

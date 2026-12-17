@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleName</key><string>Drive Downloader</string>
-<key>CFBundleDisplayName</key><string>Drive Downloader</string>
-<key>CFBundleIdentifier</key><string>local.drive-downloader</string>
-<key>CFBundleExecutable</key><string>DriveDownloader</string>
+<key>CFBundleName</key><string>SwiftD</string>
+<key>CFBundleDisplayName</key><string>SwiftD</string>
+<key>CFBundleIdentifier</key><string>local.swiftd</string>
+<key>CFBundleExecutable</key><string>SwiftD</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>

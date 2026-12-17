@@ -1,4 +1,4 @@
-# Drive Downloader
+# SwiftD
 
 A small Mac app that downloads files and whole folders from shared Google Drive links, and checks that everything arrived.
 
@@ -6,8 +6,8 @@ A small Mac app that downloads files and whole folders from shared Google Drive 
 
 ## Install
 
-1. Download `Drive-Downloader-<version>.dmg` from the link above and open it.
-2. Drag **Drive Downloader** onto **Applications**.
+1. Download `SwiftD-<version>.dmg` from the link above and open it.
+2. Drag **SwiftD** onto **Applications**.
 3. Open it from Applications.
 
 The app isn't registered with Apple, so macOS blocks it the first time. To allow it, click **Done** on the message, go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**. You do this once on each Mac. Only do it for a copy downloaded from this page.

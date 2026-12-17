@@ -1,12 +1,12 @@
 INSTALL
-1. Drag Drive Downloader onto the Applications folder.
+1. Drag SwiftD onto the Applications folder.
 2. Open it from Applications.
 
 IF MACOS SAYS IT CAN'T BE OPENED
 This app isn't registered with Apple, so macOS blocks it the first time. To allow it:
 1. Click Done on the message (not Move to Trash).
 2. Open System Settings, then Privacy & Security, and scroll down.
-3. Next to "Drive Downloader was blocked", click Open Anyway and confirm.
+3. Next to "SwiftD was blocked", click Open Anyway and confirm.
 You only do this once on each Mac.
 
 On macOS 13 or 14 you can instead right-click the app and choose Open.

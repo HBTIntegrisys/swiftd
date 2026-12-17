@@ -27,7 +27,7 @@ jobs:
       - name: Check the app opens
         run: |
           hdiutil attach -quiet -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg" dist/*.dmg
-          app="$RUNNER_TEMP/dmg/Drive Downloader.app/Contents/MacOS/DriveDownloader"
+          app="$RUNNER_TEMP/dmg/SwiftD.app/Contents/MacOS/SwiftD"
           lipo "$app" -verify_arch x86_64 arm64
           "$app" & pid=$!
           sleep 8
@@ -65,4 +65,4 @@ jobs:
           ### Install
           Download the `.dmg` below, open it and drag the app to Applications. The first time, macOS blocks it because it isn't registered with Apple: go to System Settings → Privacy & Security and click **Open Anyway**.
           NOTES
-          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "Drive Downloader $version" --notes-file notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "SwiftD $version" --notes-file notes.md

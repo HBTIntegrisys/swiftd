@@ -1,11 +1,11 @@
 import SwiftUI
 
 @main
-struct DriveDownloaderApp: App {
+struct SwiftDApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
     var body: some Scene {
-        Window("Drive Downloader", id: "main") {
+        Window("SwiftD", id: "main") {
             ContentView(engine: delegate.engine)
         }
         .defaultSize(width: 640, height: 780)

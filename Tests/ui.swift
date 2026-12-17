@@ -5,7 +5,7 @@ import SwiftUI
     let dir = tempDir(), e = Engine()
     defer { try? FileManager.default.removeItem(at: dir) }
     let w = NSWindow(contentRect: NSRect(x: 100, y: 60, width: 640, height: 780), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
-    w.title = "Drive Downloader"
+    w.title = "SwiftD"
     w.contentView = NSHostingView(rootView: ContentView(engine: e, link: link))
     w.ignoresMouseEvents = true
     w.orderFrontRegardless()

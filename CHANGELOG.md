@@ -2,6 +2,13 @@
 
 Versions follow `major.minor.patch`: patch for fixes, minor for new features, major for big changes.
 
+## 1.2.0
+
+- **Speed booster:** download up to 8 files at once. Drag the pointer before you start or while paused. In our tests with Google Drive, a folder of 51 tiny files took 3 seconds instead of 23, and large videos downloaded about 45% faster with 4 at once. Your results depend on your internet connection.
+- **On hold:** if you lower the booster while paused, the files at the top of the list go first. The others wait on hold, then continue by themselves from where they stopped.
+- **Clearer Google limits:** SwiftD now tells apart a file that Google has blocked for a while and Google asking for fewer requests. For the second, it slows down by itself and carries on. Google's reply is written to the log.
+- Each file is now requested in full only once, instead of up to three times, which helps to stay under Google's limits. Verify is faster too.
+
 ## 1.1.0
 
 - **Logs:** SwiftD now keeps a log of what it does. Click **Logs** to search it, show only problems, or export it as a text or CSV file.

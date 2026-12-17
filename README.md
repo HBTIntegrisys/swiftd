@@ -57,6 +57,17 @@ You can pause, resume or stop at any time. Stopping keeps the files that are fin
 | Download | Saves the files without overwriting anything |
 | Verify | Compares every file with Drive |
 
+### Speed booster
+
+Drag the pointer to choose how many files download together, from 1 to 8. You can change it before you start or while the download is paused. Start with 4; more helps most in folders with many small files. A single large file won't download faster.
+
+If you lower it while paused, the files at the top of the list go first. The others show **On hold** and continue by themselves.
+
+### If Google limits a download
+
+- **Google's limit for this file:** Google blocks a shared file for a while, often up to 24 hours, after it has been downloaded a lot by anyone with the link. Try again later, or ask the owner for a fresh copy.
+- **Google is busy:** too many requests in a short time. SwiftD waits, slows down and carries on by itself.
+
 ### If a file fails
 
 SwiftD goes on to the next file, then retries the failed one up to 2 times. If it still fails, click **Retry** beside that file, or **Retry** at the top for all of them.

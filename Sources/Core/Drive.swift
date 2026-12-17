@@ -25,7 +25,10 @@ struct DriveRef: Equatable {
 enum DriveError: LocalizedError, Equatable {
     case badLink
     case noAccess
-    case quota
+    /// Google refuses this file for now; the text is what Google said.
+    case quota(String)
+    /// Google wants fewer requests; the text is what Google said.
+    case busy(String)
     case notDownloadable
     case unsupported
     case listing
@@ -39,7 +42,8 @@ enum DriveError: LocalizedError, Equatable {
         switch self {
         case .badLink: return "That isn't a Google Drive file or folder link."
         case .noAccess: return "No access. The owner needs to share it as \"Anyone with the link\", or it no longer exists."
-        case .quota: return "Google's daily limit reached. Try again within 24 hours."
+        case .quota: return "Google's limit for this file. Try again later, up to 24 hours."
+        case .busy: return "Google is busy"
         case .notDownloadable: return "Can't be downloaded. The owner may have turned off downloads."
         case .unsupported: return "This type of Google file can't be downloaded."
         case .listing: return "Couldn't read the folder list. Try again."
@@ -52,10 +56,33 @@ enum DriveError: LocalizedError, Equatable {
         }
     }
 
+    var isBusy: Bool { if case .busy = self { return true } else { return false } }
+
+    /// Google's own words, for the log.
+    var reply: String {
+        switch self {
+        case .quota(let t), .busy(let t): return t.isEmpty ? "" : "Google said: \(t)"
+        default: return ""
+        }
+    }
+
+    /// Works out why Google sent a page instead of what was asked for.
+    static func refusal(_ status: Int, _ page: String) -> DriveError? {
+        let text = plainText(page)
+        func says(_ p: String) -> Bool { firstMatch(p, text, .caseInsensitive) != nil }
+        if status == 429 || status == 503 || says("unusual traffic|automated quer|rate limit|too many requests") { return .busy(String(text.prefix(200))) }
+        if says("quota exceeded|download quota|too many users have (viewed|downloaded)|bandwidth.{0,20}exceeded") { return .quota(String(text.prefix(200))) }
+        switch status {
+        case 200...299: return nil
+        case 401, 403, 404, 410: return .noAccess
+        default: return .http(status)
+        }
+    }
+
     /// Worth another automatic try, unlike a missing or forbidden file.
     var isTemporary: Bool {
         switch self {
-        case .interrupted: return true
+        case .interrupted, .busy: return true
         case .http(let code): return code >= 500 || code == 429 || code == 408
         default: return false
         }
@@ -188,4 +215,12 @@ struct CRC32C {
 
     /// Base64 of the big-endian value, as Google writes it.
     var base64: String { withUnsafeBytes(of: (~crc).bigEndian) { Data($0).base64EncodedString() } }
+}
+
+func plainText(_ html: String) -> String {
+    var t = html
+    for p in ["(?is)<(style|script)[^>]*>.*?</\\1>", "<[^>]+>"] { t = t.replacingOccurrences(of: p, with: " ", options: .regularExpression) }
+    t = unescapeHTML(t).replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+    // Long codes could be file IDs, which must not reach the log.
+    return t.replacingOccurrences(of: "[A-Za-z0-9_-]{20,}", with: "…", options: .regularExpression).trimmingCharacters(in: .whitespaces)
 }

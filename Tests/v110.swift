@@ -24,7 +24,7 @@ func fakeRelease(_ v: String) -> Data {
     check(said.filter { $0.hasPrefix("b.mp4 retry") && $0.hasSuffix("started") }.count == 2, "retried exactly 2 times")
     check(e.items[1].status == .failed("Connection lost") && e.canRetryNow(e.items[1]), "then left for a manual retry")
     check(tree(dir) == ["T", "T/a.mp4", "T/c.mp4"], "no unfinished file left behind")
-    check(FakeDrive.lock.withLock { FakeDrive.log.contains { $0.id == ID("B") && $0.range != nil } }, "retry continued from where it stopped")
+    check(FakeDrive.lock.withLock { FakeDrive.log.contains { $0.id == ID("B") && $0.range != nil && $0.range != "bytes=0-0" } }, "retry continued from where it stopped")
     check(e.items[3].status.isFailed && requests(ID("N")) == 1, "a file without access isn't retried automatically")
     FakeDrive.lock.withLock { FakeDrive.files[ID("B")]!.drops = 0; FakeDrive.files[ID("N")] = .init(name: "n.mp4", data: d) }
     let nBefore = requests(ID("N")), aBefore = requests(ID("A"))

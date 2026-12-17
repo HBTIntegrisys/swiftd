@@ -17,6 +17,8 @@ struct ContentView: View {
             updateBar
             form.frame(maxWidth: .infinity, alignment: .leading).padding(18)
             Divider()
+            BoosterView(engine: engine).padding(.horizontal, 18).padding(.vertical, 12)
+            Divider()
             stepRows.padding(.horizontal, 18).padding(.vertical, 4)
             Divider()
             overall.padding(18)
@@ -25,7 +27,7 @@ struct ContentView: View {
             Divider()
             fileList
         }
-        .frame(minWidth: 600, minHeight: 640)
+        .frame(minWidth: 600, minHeight: 660)
         .background(Color(nsColor: .windowBackgroundColor))
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
@@ -243,7 +245,7 @@ struct ContentView: View {
                 ScrollView {
                     LazyVStack(spacing: 0) {
                         ForEach(Array(engine.items.enumerated()), id: \.element.id) { i, item in
-                            FileRow(number: i + 1, numberWidth: digits * 9, item: item, isCurrent: i == engine.current,
+                            FileRow(number: i + 1, numberWidth: digits * 9, item: item, isCurrent: engine.isActive(i),
                                     retry: engine.canRetryNow(item) && !isUpdating ? { engine.retry(item.id) } : nil)
                         }
                     }
@@ -317,7 +319,7 @@ struct FileRow: View {
                 if item.status == .downloading, item.size != nil { ProgressBar(value: percent, color: .accentColor) }
                 else { Text(look.text).foregroundStyle(look.color).lineLimit(1).help(look.text) }
             }
-            .frame(width: item.status.isFailed ? 215 : 130, alignment: .leading)
+            .frame(width: item.status.isFailed ? 230 : 130, alignment: .leading)
             if item.status.isFailed {
                 Group {
                     if let retry = retry { Button(action: retry) { Text("Retry").padding(.horizontal, 6) }.accessibilityLabel("Retry \(item.name)") }
@@ -337,6 +339,7 @@ struct FileRow: View {
         switch item.status {
         case .waiting: return ("clock", "Waiting", .secondary)
         case .willRetry(let n): return ("arrow.clockwise", "Will retry, \(n) of \(Engine.mostRetries)", .orange)
+        case .onHold: return ("pause.fill", item.size == nil ? "On hold" : "On hold at \(Int(percent * 100))%", .orange)
         case .notDownloaded: return ("minus", "Not downloaded", .secondary)
         case .downloading: return ("arrow.down", "Downloading", .accentColor)
         case .paused: return ("pause.fill", item.size == nil ? "Paused" : "Paused at \(Int(percent * 100))%", .orange)

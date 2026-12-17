@@ -192,8 +192,10 @@ final class Updater: ObservableObject {
         var data = Data(), total: Int64 = 0
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 30
+        let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
         do {
-            try await DriveClient.perform(r, config: config, allows: { $0.httpMethod == "GET" && $0.url.map(allows) == true }, onResponse: { h in
+            try await DriveClient.perform(r, session: session, allows: { $0.httpMethod == "GET" && $0.url.map(allows) == true }, onResponse: { h in
                 guard h.statusCode == 200 else { throw UpdateError.unreachable }
                 total = h.expectedContentLength
                 return true

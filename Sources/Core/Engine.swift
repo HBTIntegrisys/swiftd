@@ -6,6 +6,8 @@ enum FileStatus: Equatable {
     case waiting, downloading, paused, downloaded, checking, verified
     /// Failed for now; tried again after the other files, as retry 1 or 2.
     case willRetry(Int)
+    /// Started, but making way for files higher up the list.
+    case onHold
     /// Not reached before the download was stopped.
     case notDownloaded
     /// A Google Doc, Sheet, Slides or Drawing: exported on request, so Drive has no size to compare.
@@ -61,7 +63,6 @@ final class Engine: ObservableObject {
     private let client: DriveClient
     private let usesScrolling: Bool
     private var job: Task<Void, Never>?
-    private var transfer: Task<Void, Error>?
     private var awake: NSObjectProtocol?
     private var destination = URL(fileURLWithPath: "/")
     private var root: URL?
@@ -76,16 +77,34 @@ final class Engine: ObservableObject {
     private let log: AppLog
     private let retryDelays: [Double]
     private let isOnline: () -> Bool
-    private var queue: [Int] = []
     private var todo: [Int] = []
     private var partials: [UUID: Sink] = [:]
 
+    /// How many files download together. Changes only while nothing is moving.
+    static let limits = 1...8
+    @Published private(set) var limit: Int
+    private let defaults: UserDefaults
+    private var workers: [Int: Task<Void, Never>] = [:]
+    private var transfers: [Int: Task<Void, Error>] = [:]
+    private var fatal: Error?
+    private var offline = false
+    private let busyDelays: [Double]
+    private var throttled: Int?
+    private var busyUntil = Date.distantPast
+    private var busyLevel = 0
+    private var strikes: [UUID: Int] = [:]
+
     init(client: DriveClient = DriveClient(), usesScrolling: Bool = true, log: AppLog? = nil,
-         retryDelays: [Double] = [5, 15], isOnline: @escaping () -> Bool = Connection.shared.isOnline) {
+         retryDelays: [Double] = [5, 15], busyDelays: [Double] = [10, 20, 40, 60],
+         defaults: UserDefaults = .standard, isOnline: @escaping () -> Bool = Connection.shared.isOnline) {
         self.client = client
         self.usesScrolling = usesScrolling
         self.log = log ?? .shared
         self.retryDelays = retryDelays
+        self.busyDelays = busyDelays
+        self.defaults = defaults
+        let saved = defaults.integer(forKey: "filesAtOnce")
+        limit = Engine.limits.contains(saved) ? saved : 4
         self.isOnline = isOnline
     }
 
@@ -94,6 +113,29 @@ final class Engine: ObservableObject {
     var retryableCount: Int { items.filter { $0.status.isFailed && $0.canRetry }.count }
     var waitingForRetry: Int { items.filter { if case .willRetry = $0.status { return true } else { return false } }.count }
     /// One file can be retried once the run is over, or joined to the queue while files are still downloading.
+    func isActive(_ i: Int) -> Bool { (workers[i] != nil || i == current) && items[i].status != .onHold }
+    var canChangeLimit: Bool { !isRunning || (isPaused && !isStopping) }
+
+    func setLimit(_ n: Int) {
+        let n = min(max(n, Engine.limits.lowerBound), Engine.limits.upperBound)
+        guard canChangeLimit, n != limit else { return }
+        limit = n
+        defaults.set(n, forKey: "filesAtOnce")
+        throttled = nil
+        if isRunning { arrange() }
+    }
+
+    /// While paused, shows which started files go first on resuming and which wait on hold.
+    private func arrange() {
+        guard steps[2].state == .active else { return }
+        let open = todo.filter { [.waiting, .downloading, .paused, .onHold].contains(items[$0].status) }.sorted()
+        for (rank, i) in open.enumerated() {
+            let started = workers[i] != nil || items[i].received > 0
+            items[i].status = !started ? .waiting : rank < limit ? .paused : .onHold
+        }
+        current = open.prefix(limit).first { workers[$0] != nil } ?? current
+    }
+
     func canRetryNow(_ item: FileItem) -> Bool {
         guard item.status.isFailed, item.canRetry, !isStopping else { return false }
         return !isRunning || (steps[2].state == .active && item.ref.kind != .folder)
@@ -127,7 +169,6 @@ final class Engine: ObservableObject {
         log.info("\(items[i].name) added back to the queue by hand")
         makeReady(i)
         items[i].retries = 0
-        queue.append(i)
         if !todo.contains(i) { todo.append(i) }
     }
 
@@ -168,8 +209,8 @@ final class Engine: ObservableObject {
     func pause() {
         guard isRunning, !isPaused, !isStopping else { return }
         isPaused = true
-        if let c = current, items[c].status == .downloading { items[c].status = .paused }
-        transfer?.cancel()
+        for i in workers.keys where items[i].status == .downloading { items[i].status = .paused }
+        transfers.values.forEach { $0.cancel() }
         log.info("Paused")
         beforePause = subline
         subline = "Paused. Resume carries on from here."
@@ -179,9 +220,12 @@ final class Engine: ObservableObject {
     func resume() {
         guard isRunning, isPaused else { return }
         isPaused = false
-        log.info("Resumed")
+        log.info("Resumed, \(limit) \(limit == 1 ? "file" : "files") at once")
         speeds = []
-        if let c = current, items[c].status == .paused { items[c].status = .downloading }
+        arrange()
+        for (i, w) in workers {
+            if items[i].status == .onHold { w.cancel() } else if items[i].status == .paused { items[i].status = .downloading }
+        }
         subline = steps[2].state == .active ? "Resuming…" : beforePause
         keepAwake(true)
     }
@@ -191,7 +235,8 @@ final class Engine: ObservableObject {
         isStopping = true
         isPaused = false
         job?.cancel()
-        transfer?.cancel()
+        workers.values.forEach { $0.cancel() }
+        transfers.values.forEach { $0.cancel() }
     }
 
     func stopAndWait() async {
@@ -210,6 +255,7 @@ final class Engine: ObservableObject {
         phase = .idle
         items = []; steps = Engine.freshSteps; current = nil; fraction = nil; errorText = nil; resultURL = nil
         headline = "Ready"; subline = "Paste a Drive link to begin."
+        throttled = nil; busyUntil = .distantPast; busyLevel = 0; strikes = [:]; offline = false
         root = nil; rootName = nil; folders = []; seen = []; scrollConfirmed = true; speeds = []
     }
 
@@ -308,7 +354,9 @@ final class Engine: ObservableObject {
                 if try await waitForConnection() { continue }
                 guard tries < Engine.mostRetries else { throw e }
                 tries += 1
-                try await Task.sleep(nanoseconds: UInt64(min(Double(tries) * 1.5, retryDelays[0]) * 1e9))
+                let wait = e.isBusy ? busyDelays[min(tries - 1, busyDelays.count - 1)] : min(Double(tries) * 1.5, retryDelays[0])
+                if e.isBusy { log.warning("Google is busy, waiting \(Int(wait.rounded(.up))) s. \(e.reply)") }
+                try await Task.sleep(nanoseconds: UInt64(wait * 1e9))
             }
         }
     }
@@ -316,15 +364,13 @@ final class Engine: ObservableObject {
     /// Being offline is not the file's fault, so wait for the connection instead of using up its retries.
     private func waitForConnection() async throws -> Bool {
         guard !isOnline() else { return false }
-        log.warning("No internet connection. Waiting to continue")
-        let text = subline
+        if !offline { offline = true; log.warning("No internet connection. Waiting to continue") }
         while !isOnline() {
             try await checkpoint()
             subline = "No internet connection. Waiting to continue…"
             try await Task.sleep(nanoseconds: 300_000_000)
         }
-        subline = text
-        log.info("Internet connection is back")
+        if offline { offline = false; subline = "Connected again…"; log.info("Internet connection is back") }
         return true
     }
 
@@ -431,7 +477,7 @@ final class Engine: ObservableObject {
                     catch { return (i, .failure(error)) }
                 }
             }
-            for _ in 0..<4 { try await add() }
+            for _ in 0..<max(4, limit) { try await add() }
             while let (i, result) = try await group.next() {
                 switch result {
                 case .success(let info):
@@ -442,7 +488,7 @@ final class Engine: ObservableObject {
                 case .failure(let e):
                     items[i].status = .failed(e.localizedDescription)
                     items[i].canRetry = (e as? DriveError) != .notDownloadable
-                    log.error("\(items[i].name) failed. \(e.localizedDescription)")
+                    log.error("\(items[i].name) failed. \(e.localizedDescription) \((e as? DriveError)?.reply ?? "")")
                 }
                 done += 1
                 steps[1].detail = "Size \(done) of \(todo.count)"
@@ -479,25 +525,23 @@ final class Engine: ObservableObject {
 
     private func download() async throws {
         todo = items.indices.filter { items[$0].status == .waiting }
-        queue = todo
         begin(2, "")
         speeds = []
+        fatal = nil
         if !items.isEmpty { try prepareFolders() }
-        while true {
-            while !queue.isEmpty {
-                let i = queue.removeFirst()
-                try await checkpoint()
-                try await attempt(i)
+        log.info("Downloading up to \(limit) \(limit == 1 ? "file" : "files") at once")
+        let ticker = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                self?.report()
+                try? await Task.sleep(nanoseconds: 250_000_000)
             }
-            // Everything else has had its turn, so go back to what failed.
-            let again = items.indices.filter { if case .willRetry = items[$0].status { return true } else { return false } }
-            if again.isEmpty { break }
-            current = nil
-            let delay = retryDelays[min(items[again[0]].retries, retryDelays.count - 1)]
-            subline = "Retrying \(count(again.count)) in a few seconds…"
-            let end = Date().addingTimeInterval(delay)
-            while Date() < end { try await checkpoint(); try await Task.sleep(nanoseconds: 100_000_000) }
-            queue = again + queue
+        }
+        defer { ticker.cancel() }
+        do { try await runQueue() } catch {
+            // Let every file let go of the disk before its unfinished part is removed.
+            for (i, w) in workers { w.cancel(); transfers[i]?.cancel() }
+            while let w = workers.values.first { await w.value }
+            throw error
         }
         current = nil
         let bad = failedIndices.count
@@ -505,45 +549,102 @@ final class Engine: ObservableObject {
         steps[2].detail = "\(count(savedCount)) saved" + (bad == 0 ? "" : ", \(bad) failed")
     }
 
-    /// Downloads one file. If it fails, the next file goes ahead and this one waits for its retry.
-    private func attempt(_ i: Int) async throws {
-        current = i
-        if case .willRetry(let n) = items[i].status {
-            items[i].retries = n
-            log.info("\(items[i].name) retry \(n) of \(Engine.mostRetries) started")
-        } else { log.info("\(items[i].name) started") }
-        items[i].status = isPaused ? .paused : .downloading
-        let ticker = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                self?.report(i)
-                try? await Task.sleep(nanoseconds: 250_000_000)
+    /// Keeps up to `limit` files going, always taking the highest one in the list that is free.
+    private func runQueue() async throws {
+        while true {
+            try await checkpoint()
+            if let f = fatal { throw f }
+            let now = Date()
+            if let t = throttled, now > busyUntil.addingTimeInterval(30) {
+                throttled = t + 1 < limit ? t + 1 : nil
+                if throttled == nil { busyLevel = 0; log.info("Back to \(limit) files at once") }
+                busyUntil = now
             }
+            if now >= busyUntil {
+                for i in todo.sorted() where workers.count < min(limit, throttled ?? limit) {
+                    guard workers[i] == nil, [.waiting, .onHold, .paused].contains(items[i].status) else { continue }
+                    startWorker(i)
+                }
+            }
+            let first = workers.keys.min()
+            if current != first { current = first }
+            let open = todo.contains { [.waiting, .onHold, .paused].contains(items[$0].status) }
+            if workers.isEmpty, !open {
+                // Everything else has had its turn, so go back to what failed.
+                let again = items.indices.filter { if case .willRetry = items[$0].status { return true } else { return false } }
+                if again.isEmpty { return }
+                let delay = retryDelays[min(items[again[0]].retries, retryDelays.count - 1)]
+                subline = "Retrying \(count(again.count)) in a few seconds…"
+                let end = Date().addingTimeInterval(delay)
+                while Date() < end { try await checkpoint(); try await Task.sleep(nanoseconds: 50_000_000) }
+                for i in again { if case .willRetry(let n) = items[i].status { items[i].retries = n; items[i].status = .waiting } }
+                continue
+            }
+            try await Task.sleep(nanoseconds: 30_000_000)
         }
-        defer { ticker.cancel() }
+    }
+
+    private func startWorker(_ i: Int) {
+        let again = items[i].status != .waiting
+        if again { log.info("\(items[i].name) continues at \(formatBytes(items[i].received))") }
+        else if items[i].retries > 0 { log.info("\(items[i].name) retry \(items[i].retries) of \(Engine.mostRetries) started") }
+        else { log.info("\(items[i].name) started") }
+        items[i].status = .downloading
+        workers[i] = Task { @MainActor in
+            await self.attempt(i)
+            self.workers[i] = nil
+        }
+    }
+
+    /// Downloads one file. If it fails, the others go on and this one waits for its retry.
+    private func attempt(_ i: Int) async {
         let began = Date()
         do {
             try await fetch(i)
             items[i].status = .downloaded
             log.info("\(items[i].name) downloaded, \(formatBytes(items[i].received)) in \(max(1, Int(Date().timeIntervalSince(began).rounded()))) s")
         } catch {
-            if isStopping || error is CancellationError { throw CancellationError() }
-            let why = error.localizedDescription, sink = partials[items[i].id], retries = items[i].retries
-            items[i].received = sink?.count ?? 0
+            let sink = partials[items[i].id], id = items[i].id
+            items[i].received = sink?.count ?? items[i].received
+            if isStopping || fatal != nil { return }
+            if error is CancellationError {
+                if items[i].status == .onHold { log.info("\(items[i].name) on hold at \(formatBytes(items[i].received))") }
+                else { items[i].status = .waiting }
+                return
+            }
+            let e = error as? DriveError, why = error.localizedDescription, reply = e?.reply ?? "", retries = items[i].retries
+            if e?.isBusy == true, strikes[id, default: 0] < 5 {
+                // Google asked for fewer requests. That isn't the file's fault, so it keeps its retries.
+                strikes[id, default: 0] += 1
+                items[i].status = items[i].received > 0 ? .onHold : .waiting
+                slowDown(reply)
+                return
+            }
             let tried = retries == 0 ? "failed" : "retry \(retries) of \(Engine.mostRetries) failed"
-            if (error as? DriveError)?.isTemporary == true, retries < Engine.mostRetries {
+            if e?.isTemporary == true, retries < Engine.mostRetries {
                 items[i].status = .willRetry(retries + 1)
-                log.warning("\(items[i].name) \(tried) at \(formatBytes(items[i].received)), will retry later. \(why)")
+                log.warning("\(items[i].name) \(tried) at \(formatBytes(items[i].received)), will retry later. \(why) \(reply)")
                 return
             }
             sink?.discard()
-            partials[items[i].id] = nil
+            partials[id] = nil
             items[i].received = 0
             items[i].status = .failed(why)
-            if (error as? DriveError) == .notDownloadable { items[i].canRetry = false }
-            log.error("\(items[i].name) \(tried), left for manual retry. \(why)")
+            if e == .notDownloadable { items[i].canRetry = false }
+            log.error("\(items[i].name) \(tried), left for manual retry. \(why) \(reply)")
             // A full disk or missing folder will fail every other file too.
-            if case .disk = error as? DriveError, !FileManager.default.isWritableFile(atPath: destination.path) { throw error }
+            if case .disk = e, !FileManager.default.isWritableFile(atPath: destination.path) { fatal = error }
         }
+    }
+
+    private func slowDown(_ reply: String) {
+        // Several files are usually turned away together; that counts once.
+        guard Date() >= busyUntil else { return }
+        throttled = max(1, (throttled ?? limit) / 2)
+        let delay = busyDelays[min(busyLevel, busyDelays.count - 1)]
+        busyLevel += 1
+        busyUntil = Date().addingTimeInterval(delay)
+        log.warning("Google is busy. Waiting \(Int(delay.rounded(.up))) s, then \(throttled!) at once. \(reply)")
     }
 
     private func prepareFolders() throws {
@@ -558,31 +659,49 @@ final class Engine: ObservableObject {
         } catch { throw DriveError.disk(error.localizedDescription) }
     }
 
-    private func report(_ i: Int) {
-        guard let s = partials[items[i].id], [.downloading, .paused].contains(items[i].status) else { return }
-        let got = s.count
-        if items[i].received != got { items[i].received = got }
-        var done: Int64 = 0, expected: Int64 = 0
-        for k in todo where !items[k].status.isFailed { done += items[k].received; expected += items[k].size ?? items[k].received }
-        let known = todo.contains { items[$0].size != nil }
-        fraction = known && expected > 0 ? min(1, Double(done) / Double(expected)) : Double(todo.filter { items[$0].status.isSaved }.count) / Double(max(1, todo.count))
+    private func report() {
+        guard steps[2].state == .active else { return }
+        for i in workers.keys {
+            guard let s = partials[items[i].id], [.downloading, .paused, .onHold].contains(items[i].status) else { continue }
+            let got = s.count
+            if items[i].received != got { items[i].received = got }
+        }
+        var done: Int64 = 0, expected: Int64 = 0, finished = 0, known = false
+        for k in todo {
+            if items[k].status.isSaved { finished += 1 }
+            guard !items[k].status.isFailed else { continue }
+            if items[k].size != nil { known = true }
+            done += items[k].received
+            expected += items[k].size ?? items[k].received
+        }
+        fraction = known && expected > 0 ? min(1, Double(done) / Double(expected)) : Double(finished) / Double(max(1, todo.count))
         let title = known ? "\(formatBytes(done)) of \(formatBytes(expected))" : "\(formatBytes(done)) so far"
-        let retry = items[i].retries > 0 ? ", retry \(items[i].retries) of \(Engine.mostRetries)" : ""
-        let detail = (isPaused ? "Paused at file " : "File ") + "\(i + 1) of \(items.count)" + retry
-        if steps[2].detail != detail { steps[2].detail = detail }
         if headline != title { headline = title }
-        guard !isPaused else { return }
+        let detail: String
+        if workers.count == 1, let i = workers.keys.first {
+            let retry = items[i].retries > 0 ? ", retry \(items[i].retries) of \(Engine.mostRetries)" : ""
+            detail = (isPaused ? "Paused at file " : "File ") + "\(i + 1) of \(items.count)" + retry
+        } else {
+            detail = "\(savedCount) of \(items.count) saved, " + (isPaused ? "paused" : "\(workers.count) downloading")
+        }
+        if steps[2].detail != detail { steps[2].detail = detail }
+        guard !isPaused, !offline, !workers.isEmpty || Date() < busyUntil else { return }
         let now = ProcessInfo.processInfo.systemUptime
         if let last = speeds.last, done < last.bytes { speeds = [] }
         speeds.append((now, done))
         speeds.removeAll { now - $0.time > 8 }
         guard let first = speeds.first, now - first.time > 1 else { return }
         let rate = Double(done - first.bytes) / (now - first.time)
-        if rate < 1 { subline = "Waiting for Google Drive…" }
-        else if known { subline = "\(formatBytes(Int64(rate)))/s, \(timeLeft(Double(expected - done) / rate))" }
-        else { subline = "\(formatBytes(Int64(rate)))/s" }
+        var text: String
+        if rate < 1 { text = throttled != nil ? "Google is busy. Waiting a moment…" : "Waiting for Google Drive…" }
+        else {
+            text = "\(formatBytes(Int64(rate)))/s"
+            if known { text += ", " + timeLeft(Double(expected - done) / rate) }
+            if let t = throttled { text += ". Google is busy, so \(t) at once for now" }
+        }
         let later = waitingForRetry
-        if later > 0 { subline += ". \(count(later)) will be retried." }
+        if later > 0 { text += ". \(count(later)) will be retried." }
+        if subline != text { subline = text }
     }
 
     private func timeLeft(_ s: Double) -> String {
@@ -601,12 +720,12 @@ final class Engine: ObservableObject {
         partials[item.id] = sink
         try sink.open()
         defer {
-            transfer = nil
+            transfers[i] = nil
             sink.close()
         }
         while true {
             try await checkpoint()
-            items[i].status = .downloading
+            if items[i].status != .downloading { items[i].status = .downloading }
             if item.ref.kind.exportFormat != nil { try sink.restart(at: 0) }
             let offset = sink.count
             let client = self.client
@@ -614,13 +733,13 @@ final class Engine: ObservableObject {
                 try await client.content(item.ref, offset: offset, unchangedSince: sink.modified ?? item.modified,
                                          onStart: sink.begin, onData: sink.write)
             }
-            transfer = t
+            transfers[i] = t
             do {
                 try await t.value
                 if let want = sink.expected, sink.count != want { throw DriveError.interrupted }
                 break
             } catch is CancellationError {
-                if isStopping { throw CancellationError() }
+                try Task.checkCancellation()
                 // Paused: the part-finished file stays, and the loop waits at the checkpoint.
                 continue
             } catch let e as DriveError where e.isTemporary {
@@ -628,7 +747,7 @@ final class Engine: ObservableObject {
                     log.warning("\(item.name) changed on Drive, starting it again")
                     continue
                 }
-                if try await waitForConnection() { continue }
+                if !e.isBusy, try await waitForConnection() { continue }
                 throw e
             }
         }
@@ -668,12 +787,14 @@ final class Engine: ObservableObject {
                 if onDisk > 0 { items[i].status = .exported } else { reject(i, "Google sent an empty file") }
                 continue
             }
-            // Ask Drive again rather than trusting the earlier answer; fall back to it if Drive won't say.
+            // Drive sent the size and checksum along with the file, so there is rarely a need to ask again.
             var truth = RemoteInfo(name: nil, size: item.size, crc32c: item.crc32c, modified: nil)
-            do {
-                let fresh = try await retrying { try await self.client.info(item.ref) }
-                if fresh.size != nil { truth = fresh }
-            } catch is CancellationError { throw CancellationError() } catch {}
+            if truth.size == nil {
+                do {
+                    let fresh = try await retrying { try await self.client.info(item.ref) }
+                    if fresh.size != nil { truth = fresh }
+                } catch is CancellationError { throw CancellationError() } catch {}
+            }
             if truth.size != onDisk { reject(i, "Size differs from Drive"); continue }
             if let want = truth.crc32c {
                 let got = try await Task.detached(priority: .userInitiated) { try Engine.checksum(url) }.value

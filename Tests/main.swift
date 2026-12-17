@@ -6,7 +6,7 @@ func check(_ ok: Bool, _ what: String) { print((ok ? "  ok   " : "  FAIL ") + wh
 
 /// Stands in for Google so that failures can be staged.
 final class FakeDrive: URLProtocol {
-    struct File { var name: String; var data: Data; var ranges = true; var dropAt: Int?; var drops = 0; var lieCRC = false; var modified = "Tue, 08 Dec 2026 05:48:47 GMT"; var quota = false; var slow = false }
+    struct File { var name: String; var data: Data; var ranges = true; var dropAt: Int?; var drops = 0; var lieCRC = false; var modified = "Tue, 08 Dec 2026 05:48:47 GMT"; var quota = false; var slow = false; var busy = 0 }
     static let lock = NSLock()
     static var files: [String: File] = [:]
     static var pages: [String: String] = [:]
@@ -32,7 +32,13 @@ final class FakeDrive: URLProtocol {
         FakeDrive.lock.unlock()
         if u.path.contains("embeddedfolderview") { return page.map { html($0) } ?? html("", 404) }
         guard let f = file else { return html("", 404) }
-        if f.quota { return html("Sorry, quota exceeded") }
+        if f.quota, range != "bytes=0-0" { return html("<style>x</style><p>Google Drive - Quota exceeded</p><p>Too many users have viewed or downloaded \(id) recently.</p>") }
+        if f.busy > 0, range != "bytes=0-0", u.path.contains("download") { FakeDrive.lock.withLock { FakeDrive.files[id]!.busy -= 1 }; return html("<h1>Too many requests</h1>", 429) }
+        if range == "bytes=0-0" {
+            if f.data.isEmpty { return html("", 416) }
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: u, statusCode: 206, httpVersion: nil, headerFields: ["Content-Disposition": "attachment; filename=\"\(f.name)\"", "Content-Range": "bytes 0-0/\(f.data.count)", "Last-Modified": f.modified])!, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: f.data.prefix(1)); client?.urlProtocolDidFinishLoading(self); return
+        }
         var start = 0
         if let r = range, f.ranges, (request.value(forHTTPHeaderField: "If-Range") ?? f.modified) == f.modified { start = Int(r.dropFirst(6).dropLast())! }
         var h = ["Content-Disposition": "attachment; filename=\"\(f.name)\"", "Content-Length": "\(f.data.count - start)", "Last-Modified": f.modified]
@@ -70,6 +76,8 @@ func tree(_ u: URL) -> [String] { (FileManager.default.enumerator(atPath: u.path
     return true
 }
 
+let testDefaults = UserDefaults(suiteName: "ddtest")!
+
 @MainActor func tempDir() -> URL {
     let u = FileManager.default.temporaryDirectory.appendingPathComponent("ddtest-" + UUID().uuidString)
     try! FileManager.default.createDirectory(at: u, withIntermediateDirectories: true); return u
@@ -78,7 +86,7 @@ func tree(_ u: URL) -> [String] { (FileManager.default.enumerator(atPath: u.path
 @MainActor func offline() async {
     let client = DriveClient(protocolClasses: [FakeDrive.self])
     let log = AppLog(directory: tempDir())
-    func engine(online: @escaping () -> Bool = { true }) -> Engine { Engine(client: client, usesScrolling: false, log: log, retryDelays: [0.3, 0.3], isOnline: online) }
+    func engine(online: @escaping () -> Bool = { true }) -> Engine { Engine(client: client, usesScrolling: false, log: log, retryDelays: [0.3, 0.3], busyDelays: [0.4], defaults: testDefaults, isOnline: online) }
     var c = CRC32C(); c.update(Data("123456789".utf8))
     check(c.base64 == "4waSgw==", "checksum matches the published test value")
     print("links and names")
@@ -103,7 +111,7 @@ func tree(_ u: URL) -> [String] { (FileManager.default.enumerator(atPath: u.path
     print("   ", e.headline, "|", e.subline, "|", e.steps.map(\.detail))
     check(tree(dir) == ["Top & Co", "Top & Co/Sub", "Top & Co/Sub/Doc.docx", "Top & Co/Sub/b.mp4", "Top & Co/a.mp4"], "right files in right folders, no leftovers")
     check((try? Data(contentsOf: dir.appendingPathComponent("Top & Co/Sub/b.mp4"))) == b, "file that dropped twice is identical")
-    check(FakeDrive.log.contains { $0.id == ID("B") && $0.range != nil }, "dropped file continued instead of restarting")
+    check(FakeDrive.log.contains { $0.id == ID("B") && $0.range != nil && $0.range != "bytes=0-0" }, "dropped file continued instead of restarting")
     check(e.failedIndices.count == 2 && e.retryableCount == 1, "2 failures shown, only the quota one can be retried")
     FakeDrive.lock.withLock { FakeDrive.files[ID("Q")]!.quota = false }
     let before = FakeDrive.log.count
@@ -133,7 +141,7 @@ func tree(_ u: URL) -> [String] { (FileManager.default.enumerator(atPath: u.path
         _ = await wait { !e.isRunning }
         check((try? Data(contentsOf: dir.appendingPathComponent("big.mp4"))) == big && e.items[0].status == .verified, "\(label): finished file is identical")
         check(tree(dir) == ["big.mp4"], "\(label): no leftovers")
-        let ranged = FakeDrive.log.compactMap(\.range)
+        let ranged = FakeDrive.log.compactMap(\.range).filter { $0 != "bytes=0-0" }
         check(ranged.count >= 2, "\(label): asked to continue from \(ranged)")
     }
     print("file changes on Drive while paused")
@@ -175,6 +183,7 @@ func tree(_ u: URL) -> [String] { (FileManager.default.enumerator(atPath: u.path
     e.start(link: folderLink(ID("E")), destination: dir); _ = await wait { !e.isRunning }
     check(e.phase == .finished && e.headline == "This folder is empty", "empty folder")
     await newIn110(engine, log)
+    await newIn120(engine, log)
 }
 
 let app = NSApplication.shared
@@ -182,7 +191,7 @@ app.setActivationPolicy(.accessory)
 setvbuf(stdout, nil, _IONBF, 0)
 Task { @MainActor in
     let args = CommandLine.arguments
-    if args.count > 2, args[1] == "update" { await realUpdate(URL(fileURLWithPath: args[2]), args.count > 3) } else if args.count > 2, args[1] == "full" { await full(Array(args.dropFirst(2))) } else if args.count > 3, args[1] == "ui" { await pictures(args[2], URL(fileURLWithPath: args[3])) } else if args.count > 3, args[1] == "live" { await live(args[2], URL(fileURLWithPath: args[3])) } else { await offline() }
+    if args.count > 3, args[1] == "hold" { await liveHold(args[2], URL(fileURLWithPath: args[3])) } else if args.count > 3, args[1] == "speed" { await speed(args[2], Double(args[3])!) } else if args.count > 2, args[1] == "update" { await realUpdate(URL(fileURLWithPath: args[2]), args.count > 3) } else if args.count > 2, args[1] == "full" { await full(Array(args.dropFirst(2))) } else if args.count > 3, args[1] == "ui" { await pictures(args[2], URL(fileURLWithPath: args[3])) } else if args.count > 3, args[1] == "live" { await live(args[2], URL(fileURLWithPath: args[3])) } else { await offline() }
     print(failures == 0 ? "ALL PASSED" : "\(failures) FAILED")
     exit(failures == 0 ? 0 : 1)
 }

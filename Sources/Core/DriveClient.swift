@@ -15,13 +15,19 @@ struct ListedItem {
 /// Talks to Google Drive. Strictly read-only: it can only send plain GET requests to Google over https.
 final class DriveClient {
     private let config: URLSessionConfiguration
+    private let lock = NSLock()
+    /// Connections ready to be used again. One is used by one request at a time, because requests that share a
+    /// connection also share its speed.
+    private var idle: [URLSession] = []
+
+    deinit { idle.forEach { $0.invalidateAndCancel() } }
 
     init(protocolClasses: [AnyClass]? = nil) {
         config = .ephemeral
         config.timeoutIntervalForRequest = 45
         config.timeoutIntervalForResource = 7 * 24 * 3600
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        config.httpAdditionalHeaders = ["User-Agent": "Mozilla/5.0", "Accept-Encoding": "identity"]
+        config.httpAdditionalHeaders = ["User-Agent": "Mozilla/5.0", "Accept-Encoding": "identity", "Accept-Language": "en"]
         if let p = protocolClasses { config.protocolClasses = p }
     }
 
@@ -35,18 +41,25 @@ final class DriveClient {
     func perform(_ request: URLRequest,
                  onResponse: @escaping (HTTPURLResponse) throws -> Bool,
                  onData: @escaping (Data) throws -> Void) async throws {
-        try await DriveClient.perform(request, config: config, allows: DriveClient.isAllowed, onResponse: onResponse, onData: onData)
+        let session = lock.withLock { idle.popLast() } ?? URLSession(configuration: config)
+        do {
+            try await DriveClient.perform(request, session: session, allows: DriveClient.isAllowed, onResponse: onResponse, onData: onData)
+        } catch {
+            // After a lost connection, start with a fresh one.
+            if (error as? DriveError) == .interrupted { session.invalidateAndCancel() } else { lock.withLock { idle.append(session) } }
+            throw error
+        }
+        lock.withLock { idle.append(session) }
     }
 
     /// `allows` is asked about the request and about every redirect.
-    static func perform(_ request: URLRequest, config: URLSessionConfiguration, allows: @escaping (URLRequest) -> Bool,
+    static func perform(_ request: URLRequest, session: URLSession, allows: @escaping (URLRequest) -> Bool,
                         onResponse: @escaping (HTTPURLResponse) throws -> Bool,
                         onData: @escaping (Data) throws -> Void) async throws {
         guard allows(request) else { throw DriveError.blocked(request.url?.host ?? "?") }
         let job = Transfer(allows: allows, onResponse: onResponse, onData: onData)
-        let session = URLSession(configuration: config, delegate: job, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
         let task = session.dataTask(with: request)
+        task.delegate = job
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { c in
                 job.start(c)
@@ -56,22 +69,17 @@ final class DriveClient {
     }
 
     func page(_ url: URL) async throws -> (text: String, finalURL: URL) {
-        var body = Data(), final = url
+        var body = Data(), final = url, status = 0
         try await perform(URLRequest(url: url), onResponse: { r in
             final = r.url ?? url
-            try DriveClient.checkStatus(r)
+            status = r.statusCode
+            if final.host == "accounts.google.com" { throw DriveError.noAccess }
             return true
         }, onData: { body.append($0) })
-        return (String(decoding: body, as: UTF8.self), final)
-    }
-
-    static func checkStatus(_ r: HTTPURLResponse) throws {
-        if r.url?.host == "accounts.google.com" { throw DriveError.noAccess }
-        switch r.statusCode {
-        case 200...299: return
-        case 401, 403, 404, 410: throw DriveError.noAccess
-        default: throw DriveError.http(r.statusCode)
-        }
+        let text = String(decoding: body, as: UTF8.self)
+        // A folder may hold a file called "Quota exceeded", so judge the wording only when Google refused.
+        if !(200...299).contains(status), let e = DriveError.refusal(status, text) { throw e }
+        return (text, final)
     }
 
     /// open?id= links do not say what they are; Google's redirect does.
@@ -128,22 +136,24 @@ final class DriveClient {
 
     /// Opens the file's content, stepping through Google's large-file notice if it appears.
     /// `offset` asks to continue a part-downloaded file; `onStart` is told where the data really begins.
-    func content(_ ref: DriveRef, offset: Int64 = 0, unchangedSince: String? = nil,
+    func content(_ ref: DriveRef, offset: Int64 = 0, unchangedSince: String? = nil, firstByteOnly: Bool = false,
                  onStart: @escaping (RemoteInfo, Int64) throws -> Bool,
                  onData: @escaping (Data) throws -> Void) async throws {
         var extra: [String: String] = [:]
         for _ in 0..<2 {
             var request = URLRequest(url: DriveClient.contentURL(ref, extra: extra))
+            if firstByteOnly { request.setValue("bytes=0-0", forHTTPHeaderField: "Range") }
             if offset > 0 {
                 request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
                 if let m = unchangedSince { request.setValue(m, forHTTPHeaderField: "If-Range") }
             }
-            var isFile = false, wantsBody = true, page = Data()
+            var isFile = false, wantsBody = true, page = Data(), status = 0
             try await perform(request, onResponse: { r in
-                if r.statusCode == 416 { throw DriveError.interrupted }
-                try DriveClient.checkStatus(r)
+                if r.statusCode == 416 { throw firstByteOnly ? DriveError.http(416) : .interrupted }
+                if r.url?.host == "accounts.google.com" { throw DriveError.noAccess }
+                status = r.statusCode
                 let disposition = r.value(forHTTPHeaderField: "Content-Disposition")
-                isFile = disposition != nil
+                isFile = disposition != nil && (200...299).contains(status)
                 guard isFile else { return true }
                 var info = RemoteInfo(name: disposition.flatMap(DriveClient.fileName), size: nil, crc32c: nil,
                                       modified: r.value(forHTTPHeaderField: "Last-Modified"))
@@ -164,7 +174,7 @@ final class DriveClient {
             })
             if isFile { return }
             let text = String(decoding: page, as: UTF8.self)
-            if firstMatch("quota|too many users", text, .caseInsensitive) != nil { throw DriveError.quota }
+            if let e = DriveError.refusal(status, text) { throw e }
             for tag in allMatches("<input[^>]*>", text) {
                 if let n = firstMatch("name=\"([^\"]*)\"", tag[0]), let v = firstMatch("value=\"([^\"]*)\"", tag[0]) {
                     extra[unescapeHTML(n[1])] = unescapeHTML(v[1])
@@ -175,10 +185,16 @@ final class DriveClient {
         throw DriveError.notDownloadable
     }
 
-    /// Reads a file's name, size and checksum from Drive without downloading it.
+    /// Reads a file's name and size by asking for its first byte only, so that it isn't counted as another download.
+    /// Google answers this even for a file it has blocked; that shows up when the download starts.
     func info(_ ref: DriveRef) async throws -> RemoteInfo {
         var out = RemoteInfo()
-        try await content(ref, onStart: { info, _ in out = info; return false }, onData: { _ in })
+        do {
+            try await content(ref, firstByteOnly: true, onStart: { info, _ in out = info; return false }, onData: { _ in })
+        } catch DriveError.http(416) {
+            // An empty file has no first byte.
+            try await content(ref, onStart: { info, _ in out = info; return false }, onData: { _ in })
+        }
         return out
     }
 

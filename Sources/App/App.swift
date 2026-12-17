@@ -8,7 +8,7 @@ struct SwiftDApp: App {
         Window("SwiftD", id: "main") {
             ContentView(engine: delegate.engine, updater: delegate.updater)
         }
-        .defaultSize(width: 660, height: 800)
+        .defaultSize(width: 660, height: 900)
         .commands {
             CommandGroup(replacing: .newItem) {}
             CommandGroup(after: .appInfo) {

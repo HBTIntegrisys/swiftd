@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import Network
+import CryptoKit
 
 enum FileStatus: Equatable {
     case waiting, downloading, paused, downloaded, checking, verified
@@ -34,6 +35,8 @@ struct FileItem: Identifiable {
     var isBadCopy = false
     /// Saved by an earlier run, so it is never deleted, even if it no longer matches.
     var isEarlier = false
+    /// Not shared publicly; signing in might be enough to get it.
+    var needsSignIn = false
     var saved: URL?
 }
 
@@ -64,6 +67,23 @@ final class Engine: ObservableObject {
     @Published private(set) var fraction: Double?
     @Published private(set) var errorText: String?
     @Published private(set) var resultURL: URL?
+    /// The link itself couldn't be opened because it isn't shared with SwiftD's way in.
+    @Published private(set) var linkNeedsAccess = false
+    var needsSignInCount: Int { items.filter { $0.status.isFailed && $0.needsSignIn }.count }
+    var isSignedIn: Bool { client.isSignedIn }
+
+    /// What a failure says on its row, pointing to sign-in when that could help.
+    private func reason(_ e: Error) -> (text: String, signIn: Bool) {
+        switch e as? DriveError {
+        case .noAccess? where !client.isSignedIn: return ("No access, sign in to download", true)
+        case .noAccess?: return ("Your account can't open this", false)
+        case .signedOut?: return (DriveError.signedOut.localizedDescription, true)
+        default: return (e.localizedDescription, false)
+        }
+    }
+
+    /// Gives the files that needed access another go, now that the account may open them.
+    func retryNeedingSignIn() { retry(Set(items.filter { $0.status.isFailed && $0.needsSignIn }.map(\.id))) }
 
     private static let freshSteps = ["Find files", "Check space", "Download", "Verify"].map { Step(title: $0) }
     private let client: DriveClient
@@ -202,6 +222,7 @@ final class Engine: ObservableObject {
         // This copy was saved by SwiftD and is known to be bad.
         if let bad = items[i].saved, !items[i].isEarlier { try? FileManager.default.removeItem(at: bad) }
         items[i].isEarlier = false
+        items[i].needsSignIn = false
         items[i].saved = nil
         items[i].isBadCopy = false
         items[i].received = partials[items[i].id]?.count ?? 0
@@ -284,6 +305,7 @@ final class Engine: ObservableObject {
         phase = .idle
         partials = [:]; record = nil; isContinuing = false; canRemember = false; newlySaved = 0
         clockStart = nil; clockBase = 0; elapsed = 0; remaining = nil
+        linkNeedsAccess = false
         items = []; steps = Engine.freshSteps; current = nil; fraction = nil; errorText = nil; resultURL = nil
         headline = "Ready"; subline = "Paste a Drive link to begin."
         throttled = nil; busyUntil = .distantPast; busyLevel = 0; strikes = [:]; offline = false
@@ -321,6 +343,7 @@ final class Engine: ObservableObject {
                     let text = error.localizedDescription
                     if let a = active { steps[a].state = .failed; steps[a].detail = "Couldn't finish" }
                     errorText = text
+                    linkNeedsAccess = [.noAccess, .signedOut].contains(error as? DriveError)
                     headline = "Download didn't finish"
                     subline = text
                     log.error("Download didn't finish. \(text)")
@@ -520,7 +543,7 @@ final class Engine: ObservableObject {
     }
 
     private func keepAwake(_ on: Bool) {
-        if on, awake == nil {
+        if on, awake == nil, defaults.object(forKey: "keepAwake") as? Bool ?? true {
             awake = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .idleSystemSleepDisabled], reason: "Downloading from Google Drive")
         } else if !on, let a = awake {
             ProcessInfo.processInfo.endActivity(a)
@@ -542,7 +565,7 @@ final class Engine: ObservableObject {
 
         var refs: [(name: String, ref: DriveRef?)] = (listing?.items ?? []).map { ($0.name, try? parseLink($0.link)) }
         // Drive's page shows about 50 items at a time, so scroll it to the end to prove nothing is missing.
-        if usesScrolling, (listError as? DriveError) != .noAccess, isRoot || listing == nil || refs.count >= 50 {
+        if usesScrolling, !client.isSignedIn, (listError as? DriveError) != .noAccess, isRoot || listing == nil || refs.count >= 50 {
             let base = items.count
             steps[0].detail = "Scanning the folder"
             let outcome = try await FolderScroller().scroll(ref, expected: listing.map { $0.items.count }, checkpoint: checkpoint) { n in
@@ -565,7 +588,8 @@ final class Engine: ObservableObject {
         if let e = listError {
             if isRoot { throw e }
             log.error("Folder \(title ?? "") couldn't be read. \(e.localizedDescription)")
-            items.append(FileItem(name: title ?? "Folder", ref: ref, path: path, status: .failed(e.localizedDescription)))
+            let why = reason(e)
+            items.append(FileItem(name: title ?? "Folder", ref: ref, path: path, status: .failed(why.text), needsSignIn: why.signIn))
             return
         }
         if !folders.contains(path) { folders.append(path) }
@@ -583,7 +607,8 @@ final class Engine: ObservableObject {
             } catch is CancellationError { throw CancellationError() }
             catch {
                 log.error("\(name) couldn't be opened. \(error.localizedDescription)")
-                items.append(FileItem(name: name, ref: found, path: path, status: .failed(error.localizedDescription)))
+                let why = reason(error)
+                items.append(FileItem(name: name, ref: found, path: path, status: .failed(why.text), needsSignIn: why.signIn))
             }
             steps[0].detail = "Scanning the folder, \(items.count) files found so far"
         }
@@ -599,7 +624,7 @@ final class Engine: ObservableObject {
     private func finishFinding() {
         steps[0].state = .done
         let isFolder = rootName != nil
-        let end = !isFolder || !usesScrolling ? "" : scrollConfirmed ? ", end of folder reached" : ", but a full scan couldn't confirm it"
+        let end = !isFolder || !usesScrolling || client.isSignedIn ? "" : scrollConfirmed ? ", end of folder reached" : ", but a full scan couldn't confirm it"
         steps[0].detail = "\(count(items.count)) found" + end
         if scrollConfirmed { log.info(steps[0].detail) } else { log.warning(steps[0].detail) }
     }
@@ -608,7 +633,7 @@ final class Engine: ObservableObject {
 
     private func measure() async throws {
         begin(1, "Reading file sizes")
-        let todo = items.indices.filter { (items[$0].status == .waiting || items[$0].isEarlier) && items[$0].ref.kind.exportFormat == nil }
+        let todo = items.indices.filter { (items[$0].status == .waiting || items[$0].isEarlier) && (items[$0].ref.kind.exportFormat == nil || client.isSignedIn) }
         var done = 0, next = 0
         try await withThrowingTaskGroup(of: (Int, Result<RemoteInfo, Error>).self) { @MainActor group in
             @MainActor func add() async throws {
@@ -645,7 +670,9 @@ final class Engine: ObservableObject {
                     items[i].crc32c = info.crc32c
                     items[i].modified = info.modified
                 case .failure(let e):
-                    items[i].status = .failed(e.localizedDescription)
+                    let why = reason(e)
+                    items[i].status = .failed(why.text)
+                    items[i].needsSignIn = why.signIn
                     items[i].canRetry = (e as? DriveError) != .notDownloadable
                     log.error("\(items[i].name) failed. \(e.localizedDescription) \((e as? DriveError)?.reply ?? "")")
                 }
@@ -794,7 +821,9 @@ final class Engine: ObservableObject {
                 partials[id] = nil
             }
             items[i].received = 0
-            items[i].status = .failed(why)
+            let shown = reason(error)
+            items[i].status = .failed(shown.text)
+            items[i].needsSignIn = shown.signIn
             if e == .notDownloadable { items[i].canRetry = false }
             log.error("\(items[i].name) \(tried), left for manual retry. \(why) \(reply)")
             // A full disk or missing folder will fail every other file too.
@@ -963,7 +992,8 @@ final class Engine: ObservableObject {
             }
             if truth.size != onDisk { reject(i, "Size differs from Drive"); continue }
             if let want = truth.crc32c {
-                let got = try await Task.detached(priority: .userInitiated) { try Engine.checksum(url) }.value
+                let md5 = want.hasPrefix("md5:")
+                let got = try await Task.detached(priority: .userInitiated) { try md5 ? "md5:" + Engine.md5(url) : Engine.checksum(url) }.value
                 if got != want { reject(i, "Contents differ from Drive"); continue }
             }
             items[i].status = .verified
@@ -984,6 +1014,20 @@ final class Engine: ObservableObject {
         items[i].status = .failed(why)
         items[i].isBadCopy = true
         log.error("\(items[i].name) failed its check. \(why)")
+    }
+
+    nonisolated static func md5(_ url: URL) throws -> String {
+        do {
+            let h = try FileHandle(forReadingFrom: url)
+            defer { try? h.close() }
+            var m = Insecure.MD5()
+            while try autoreleasepool(invoking: {
+                guard let d = try h.read(upToCount: 4 << 20), !d.isEmpty else { return false }
+                m.update(data: d)
+                return true
+            }) {}
+            return m.finalize().map { String(format: "%02x", $0) }.joined()
+        } catch { throw DriveError.disk(error.localizedDescription) }
     }
 
     nonisolated static func checksum(_ url: URL) throws -> String {

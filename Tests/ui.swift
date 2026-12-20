@@ -5,13 +5,14 @@ import SwiftUI
     let dir = tempDir(), log = AppLog(directory: tempDir()), e = Engine(log: log, defaults: testDefaults)
     let defaults = UserDefaults(suiteName: "ddtest")!
     defaults.set(Date().timeIntervalSince1970, forKey: "lastUpdateCheck")
+    let account = Account(auth: GoogleAuth(client: GoogleClient(id: "x", secret: "y"), store: MemoryStore()), log: log)
     let recents = Recents(file: tempDir().appendingPathComponent("Recent.json"))
     let updater = Updater(app: dir, current: "1.1.0", log: log, defaults: defaults) { _, _ in fakeRelease("1.2.0") }
     func host<V: View>(_ v: V) -> NSView { let h = NSHostingView(rootView: v); if #available(macOS 14, *) { h.sceneBridgingOptions = .all }; return h }
     defer { try? FileManager.default.removeItem(at: dir) }
     let w = NSWindow(contentRect: NSRect(x: 100, y: 60, width: 660, height: 900), styleMask: [.titled, .resizable], backing: .buffered, defer: false)
     w.title = "SwiftD"
-    w.contentView = host( ContentView(engine: e, updater: updater, recents: recents, link: link))
+    w.contentView = host( ContentView(engine: e, updater: updater, recents: recents, account: account, link: link))
     w.ignoresMouseEvents = true
     w.orderFrontRegardless()
     func shot(_ name: String) async {
@@ -47,7 +48,7 @@ import SwiftUI
     }
     FakeDrive.pages[ID("F")] = page
     let f = Engine(client: DriveClient(protocolClasses: [FakeDrive.self]), usesScrolling: false, log: log, retryDelays: [0.3, 2.5], defaults: testDefaults)
-    w.contentView = host(ContentView(engine: f, updater: updater, recents: recents, link: folderLink(ID("F"))))
+    w.contentView = host(ContentView(engine: f, updater: updater, recents: recents, account: account, link: folderLink(ID("F"))))
     w.orderFrontRegardless()
     f.start(link: folderLink(ID("F")), destination: dir)
     _ = await wait { f.items.count == 30 && f.items[17].status == .willRetry(2) }
@@ -58,6 +59,10 @@ import SwiftUI
     f.retryFailed(); _ = await wait { !f.isRunning }
     await shot("7-complete")
     await updater.check(); await shot("8-update"); updater.later()
+    let signed = Account(auth: GoogleAuth(client: GoogleClient(id: "x", secret: "y"), store: { let m = MemoryStore(); m.item = ("R", "name@example.com"); return m }()), log: log)
+    w.contentView = host(ContentView(engine: f, updater: updater, recents: recents, account: account, link: folderLink(ID("F")), section: .account)); await shot("15-account-out")
+    w.contentView = host(ContentView(engine: f, updater: updater, recents: recents, account: signed, link: folderLink(ID("F")), section: .account)); await shot("16-account-in")
+    w.contentView = host(ContentView(engine: f, updater: updater, recents: recents, account: signed, link: folderLink(ID("F")), section: .general)); await shot("17-general")
     FakeDrive.reset()
     page = "<title>Trip</title>"
     for i in 0..<12 {
@@ -68,7 +73,7 @@ import SwiftUI
     FakeDrive.pages[ID("F")] = page
     let h = Engine(client: DriveClient(protocolClasses: [FakeDrive.self]), usesScrolling: false, log: log, recents: recents, defaults: testDefaults)
     h.setLimit(5)
-    w.contentView = host(ContentView(engine: h, updater: updater, recents: recents, link: folderLink(ID("F"))))
+    w.contentView = host(ContentView(engine: h, updater: updater, recents: recents, account: account, link: folderLink(ID("F"))))
     h.start(link: folderLink(ID("F")), destination: dir)
     _ = await wait { h.items.count == 12 && h.items[4].received > 1_400_000 }
     await shot("10-five"); h.pause(); h.setLimit(2); await shot("11-hold"); h.resume(); await shot("12-two")

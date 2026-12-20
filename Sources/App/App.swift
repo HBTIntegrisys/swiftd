@@ -6,7 +6,7 @@ struct SwiftDApp: App {
 
     var body: some Scene {
         Window("SwiftD", id: "main") {
-            ContentView(engine: delegate.engine, updater: delegate.updater, recents: .shared)
+            ContentView(engine: delegate.engine, updater: delegate.updater, recents: .shared, account: delegate.account)
         }
         .defaultSize(width: 660, height: 900)
         .commands {
@@ -23,7 +23,8 @@ struct SwiftDApp: App {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    let engine = Engine(recents: .shared)
+    let account = Account(auth: GoogleAuth())
+    lazy var engine = Engine(client: DriveClient(auth: account.auth), recents: .shared)
     let updater = Updater()
 
     func applicationDidFinishLaunching(_ n: Notification) {

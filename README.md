@@ -57,6 +57,17 @@ You can pause, resume or stop at any time. Stopping keeps what you have, so you 
 | Download | Saves the files without overwriting anything |
 | Verify | Compares every file with Drive |
 
+### Sign in with Google (optional)
+
+Without signing in, SwiftD downloads anything shared as **Anyone with the link**. To also download private files and subfolders that your Google account can open, click the gear at the top right, choose **Account** and **Sign in with Google**.
+
+- Your browser opens Google's page. Choose your account and allow SwiftD to view your Drive files.
+- SwiftD can only view and download. It can't change, move, share or delete anything.
+- The sign-in is kept in your Mac's Keychain. After an update, macOS may ask once to let SwiftD use it.
+- Until Google has reviewed SwiftD, only accounts added as testers can sign in, and Google shows a "hasn't verified this app" screen.
+
+See [PRIVACY.md](PRIVACY.md). Publishers: [GOOGLE-SETUP.md](GOOGLE-SETUP.md).
+
 ### Continue a download
 
 Click the arrow in the link field to see your last 3 downloads, then choose one. Pasting a link you used before works too.
@@ -96,8 +107,8 @@ SwiftD checks GitHub for a new version once a day and offers to install it. You 
 
 ## Good to know
 
-- It works with links shared as **Anyone with the link**. It never asks you to sign in.
-- It only reads from Drive. It can't change, move or delete anything there.
+- It works with links shared as **Anyone with the link**, or with anything your Google account can open if you sign in.
+- It only reads from Drive. It can't change, move, share or delete anything there.
 - Google Docs, Sheets, Slides and Drawings are saved as Word, Excel, PowerPoint and PNG files.
 - Files whose owner has turned off downloading can't be downloaded.
 - It reads Drive's public web pages, so a change by Google can break it until the app is updated.

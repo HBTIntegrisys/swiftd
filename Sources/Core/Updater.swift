@@ -58,6 +58,7 @@ final class Updater: ObservableObject {
 
     /// At most once a day, and silent unless there is something new.
     func checkDaily() async {
+        guard defaults.object(forKey: "checkUpdatesDaily") as? Bool ?? true else { return }
         guard Date().timeIntervalSince1970 - defaults.double(forKey: "lastUpdateCheck") > 86400 else { return }
         await check(quietly: true)
     }

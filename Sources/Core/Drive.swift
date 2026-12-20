@@ -37,6 +37,8 @@ enum DriveError: LocalizedError, Equatable {
     case disk(String)
     case tooBig(need: Int64, free: Int64)
     case interrupted
+    case signedOut
+    case tooLargeToExport
 
     var errorDescription: String? {
         switch self {
@@ -53,6 +55,8 @@ enum DriveError: LocalizedError, Equatable {
         case .tooBig(let need, let free):
             return "Not enough space: \(formatBytes(need)) needed, \(formatBytes(free)) free."
         case .interrupted: return "Connection lost"
+        case .signedOut: return "Sign in again to download this."
+        case .tooLargeToExport: return "Too large for Google to export. Open it in Google and download it there."
         }
     }
 

@@ -2,6 +2,15 @@
 
 Versions follow `major.minor.patch`: patch for fixes, minor for new features, major for big changes.
 
+## 1.4.0
+
+- **Sign in with Google (optional):** download private files and subfolders that your Google account can open. Click the gear at the top right, then **Account**. SwiftD asks only to view and download, never to change anything. The sign-in is kept in your Mac's Keychain.
+- When signed in, SwiftD uses Google's Drive API, which lists every subfolder and follows shortcuts.
+- **Can't open a link?** SwiftD now says so in a popup and offers to sign in. Files inside a folder that need access are marked, with **Sign in and retry**.
+- **Settings:** the gear also opens **General**, where you can turn off the daily update check or keeping the Mac awake.
+
+While SwiftD's sign-in is waiting for Google's review, only accounts added as testers can sign in. Everything else works without signing in.
+
 ## 1.3.0
 
 - **Recent downloads:** click the arrow in the link field to see your last 3 downloads. Choosing one fills in the link, the folder and the booster setting.

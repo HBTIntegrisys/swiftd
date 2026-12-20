@@ -185,6 +185,7 @@ let testDefaults = UserDefaults(suiteName: "ddtest")!
     await newIn110(engine, log)
     await newIn120(engine, log)
     await newIn130(client, log)
+    await newIn140(log)
 }
 
 let app = NSApplication.shared

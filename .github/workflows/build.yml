@@ -24,6 +24,15 @@ jobs:
         run: uname -m && ./test.sh
       - name: Build
         run: ./build.sh
+        env:
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          GOOGLE_CLIENT_SECRET: ${{ secrets.GOOGLE_CLIENT_SECRET }}
+      - name: Check sign-in is included in releases
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          hdiutil attach -quiet -nobrowse -readonly -mountpoint "$RUNNER_TEMP/check" dist/*.dmg
+          plutil -extract GoogleClientID raw "$RUNNER_TEMP/check/SwiftD.app/Contents/Info.plist"
+          hdiutil detach -quiet "$RUNNER_TEMP/check"
       - name: Check the app opens
         run: |
           hdiutil attach -quiet -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg" dist/*.dmg

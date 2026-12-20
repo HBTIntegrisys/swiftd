@@ -4,6 +4,7 @@ struct ContentView: View {
     @ObservedObject var engine: Engine
     @ObservedObject var updater: Updater
     @ObservedObject var recents: Recents
+    @ObservedObject var account: Account
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openURL) private var openURL
     @AppStorage("destination") private var destinationPath = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0].path
@@ -11,6 +12,10 @@ struct ContentView: View {
     @State private var linkError: String?
     @State private var follow = true
     @State private var showsRecent = false
+    @State var section: SettingsSection?
+    @State private var showsNoAccess = false
+    /// The link to try again once signed in.
+    @State private var afterSignIn: String?
     @State var offer: RecentDownload?
     /// What to go back to on "Not now".
     @State private var earlierDestination: String?
@@ -19,6 +24,7 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let s = section { SettingsStrip(section: s, account: account) { section = nil } }
             updateBar
             form.frame(maxWidth: .infinity, alignment: .leading).padding(18)
             Divider()
@@ -39,10 +45,31 @@ struct ContentView: View {
                 Button { openWindow(id: "logs") } label: { Text("Logs").padding(.horizontal, 6) }
                     .help("See what SwiftD has done, and any problems")
             }
+            ToolbarItem(placement: .primaryAction) {
+                Menu {
+                    Button { section = .account } label: { Label("Account: " + accountLine, systemImage: "person.crop.circle") }
+                    Button { section = .general } label: { Label("General", systemImage: "slider.horizontal.3") }
+                } label: { Image(systemName: "gearshape") }
+                    .help("Settings")
+                    .accessibilityLabel("Settings")
+            }
         }
         .task { await updater.checkDaily() }
         .onChange(of: engine.phase) { phase in
             if phase == .stopped || phase == .couldNotStart { offer = recents.match(link) }
+            if phase == .couldNotStart, engine.linkNeedsAccess { showsNoAccess = true }
+        }
+        .alert("This link can't be opened", isPresented: $showsNoAccess) {
+            if account.isSignedIn || account.state == .unavailable {
+                Button("OK", role: .cancel) {}
+            } else {
+                Button("Sign in with Google") { signInThenRetry(link) }
+                Button("OK", role: .cancel) {}
+            }
+        } message: {
+            if let e = account.email { Text("Your account (\(e)) can't open it. Ask the owner to share it with you.") }
+            else if account.state == .unavailable { Text("It may be private, or shared only with certain people. Ask the owner to share it as \"Anyone with the link\".") }
+            else { Text("It may be private, or shared only with certain people. If your Google account has access, sign in and try again.") }
         }
     }
 
@@ -132,7 +159,16 @@ struct ContentView: View {
                     .background(RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.12)))
                 }
             }
-            row("") { HStack(spacing: 8) { if let o = offer, !engine.isRunning { offerButtons(o) } else { buttons } }.fixedSize() }.controlSize(.large).padding(.top, 4)
+            row("") {
+                HStack(spacing: 8) {
+                    if let o = offer, !engine.isRunning { offerButtons(o) } else { buttons }
+                    if let e = account.email {
+                        Label("Using \(e)", systemImage: "person.crop.circle.badge.checkmark").font(.callout).foregroundStyle(.secondary).lineLimit(1).padding(.leading, 6)
+                    }
+                }
+                .fixedSize()
+            }
+            .controlSize(.large).padding(.top, 4)
         }
     }
 
@@ -140,6 +176,27 @@ struct ContentView: View {
         HStack(spacing: 8) {
             Text(label).foregroundStyle(.secondary).frame(width: 56, alignment: .leading)
             content()
+        }
+    }
+
+    private var accountLine: String {
+        switch account.state {
+        case .signedIn(let e): return e
+        case .signingIn: return "signing in…"
+        case .expired: return "sign in again"
+        case .unavailable: return "not available"
+        default: return "not signed in"
+        }
+    }
+
+    /// Signs in, then picks up where things stopped: the whole link, or the files that needed access.
+    private func signInThenRetry(_ again: String?) {
+        section = .account
+        account.signIn {
+            section = nil
+            guard !engine.isRunning else { return }
+            if let l = again, l == link, engine.phase == .couldNotStart || engine.phase == .idle { start() }
+            else if engine.needsSignInCount > 0 { follow = true; engine.retryNeedingSignIn() }
         }
     }
 
@@ -210,6 +267,10 @@ struct ContentView: View {
             Button { engine.stop() } label: { Label(engine.isStopping ? "Stopping…" : "Stop", systemImage: "stop.fill").padding(.horizontal, 6) }
                 .disabled(engine.isStopping)
         case .finished:
+            if engine.needsSignInCount > 0, !account.isSignedIn, account.state != .unavailable {
+                let n = engine.needsSignInCount
+                PaddedButton("Sign in and retry \(n) \(n == 1 ? "file" : "files")") { signInThenRetry(nil) }.buttonStyle(.borderedProminent)
+            }
             if engine.retryableCount > 0 {
                 PaddedButton("Retry \(engine.retryableCount) failed \(engine.retryableCount == 1 ? "file" : "files")") { follow = true; engine.retryFailed() }
                     .buttonStyle(.borderedProminent).disabled(isUpdating)

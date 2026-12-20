@@ -22,7 +22,12 @@ final class DriveClient {
 
     deinit { idle.forEach { $0.invalidateAndCancel() } }
 
-    init(protocolClasses: [AnyClass]? = nil) {
+    /// When set and signed in, Google's Drive API is used, which sees everything the account can open.
+    let auth: GoogleAuth?
+    var isSignedIn: Bool { auth?.isSignedIn == true }
+
+    init(protocolClasses: [AnyClass]? = nil, auth: GoogleAuth? = nil) {
+        self.auth = auth
         config = .ephemeral
         config.timeoutIntervalForRequest = 45
         config.timeoutIntervalForResource = 7 * 24 * 3600
@@ -34,7 +39,7 @@ final class DriveClient {
     static func isAllowed(_ r: URLRequest) -> Bool {
         guard let u = r.url, u.scheme == "https", let h = u.host?.lowercased() else { return false }
         return (r.httpMethod ?? "GET") == "GET" && r.httpBody == nil && r.httpBodyStream == nil
-            && (h.hasSuffix(".google.com") || h.hasSuffix(".googleusercontent.com"))
+            && (h.hasSuffix(".google.com") || h.hasSuffix(".googleusercontent.com") || h == "www.googleapis.com")
     }
 
     /// Runs one request. `onResponse` decides whether to read the body; `onData` runs in order on a private queue.
@@ -84,6 +89,7 @@ final class DriveClient {
 
     /// open?id= links do not say what they are; Google's redirect does.
     func resolve(_ ref: DriveRef) async throws -> DriveRef {
+        if isSignedIn { return try await apiResolve(ref) }
         guard ref.kind == .unknown else { return ref }
         var c = URLComponents(string: "https://drive.google.com/open")!
         c.queryItems = [.init(name: "id", value: ref.id)] + (ref.key.map { [.init(name: "resourcekey", value: $0)] } ?? [])
@@ -97,6 +103,7 @@ final class DriveClient {
 
     /// Drive's public listing of a folder, which is not paged like the folder page.
     func listFolder(_ ref: DriveRef) async throws -> (title: String, items: [ListedItem]) {
+        if isSignedIn { return try await apiList(ref) }
         var c = URLComponents(string: "https://drive.google.com/embeddedfolderview")!
         c.queryItems = [.init(name: "id", value: ref.id)] + (ref.key.map { [.init(name: "resourcekey", value: $0)] } ?? [])
         return try DriveClient.parseListing(try await page(c.url!).text)
@@ -139,6 +146,7 @@ final class DriveClient {
     func content(_ ref: DriveRef, offset: Int64 = 0, unchangedSince: String? = nil, firstByteOnly: Bool = false,
                  onStart: @escaping (RemoteInfo, Int64) throws -> Bool,
                  onData: @escaping (Data) throws -> Void) async throws {
+        if isSignedIn { return try await apiContent(ref, offset: offset, onStart: onStart, onData: onData) }
         var extra: [String: String] = [:]
         for _ in 0..<2 {
             var request = URLRequest(url: DriveClient.contentURL(ref, extra: extra))
@@ -188,6 +196,7 @@ final class DriveClient {
     /// Reads a file's name and size by asking for its first byte only, so that it isn't counted as another download.
     /// Google answers this even for a file it has blocked; that shows up when the download starts.
     func info(_ ref: DriveRef) async throws -> RemoteInfo {
+        if isSignedIn { return try await apiInfo(ref) }
         var out = RemoteInfo()
         do {
             try await content(ref, firstByteOnly: true, onStart: { info, _ in out = info; return false }, onData: { _ in })
@@ -204,6 +213,153 @@ final class DriveClient {
         // Headers may be decoded as latin-1 while Google sends UTF-8.
         if let d = m[1].data(using: .isoLatin1), let s = String(data: d, encoding: .utf8) { return s }
         return m[1]
+    }
+}
+
+// MARK: Google's Drive API, when signed in
+
+extension DriveClient {
+    private static let fields = "id,name,mimeType,size,md5Checksum,modifiedTime,resourceKey,shortcutDetails(targetId,targetMimeType,targetResourceKey)"
+    private static let native: [String: DriveKind] = [
+        "application/vnd.google-apps.folder": .folder, "application/vnd.google-apps.document": .document,
+        "application/vnd.google-apps.spreadsheet": .spreadsheets, "application/vnd.google-apps.presentation": .presentation,
+        "application/vnd.google-apps.drawing": .drawings,
+    ]
+    private static let exportTypes: [DriveKind: String] = [
+        .document: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        .spreadsheets: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        .presentation: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        .drawings: "image/png",
+    ]
+
+    static func apiURL(_ path: String, _ query: [String: String]) -> URL {
+        var c = URLComponents(string: "https://www.googleapis.com/drive/v3/" + path)!
+        c.queryItems = (query.merging(["supportsAllDrives": "true"]) { a, _ in a }).sorted { $0.key < $1.key }.map { .init(name: $0.key, value: $0.value) }
+        return c.url!
+    }
+
+    /// One request to the API, signed with the account. Tries once more with a fresh token if Google asks.
+    private func apiRequest(_ url: URL, ref: DriveRef?, range: String? = nil,
+                            onResponse: @escaping (HTTPURLResponse) throws -> Bool, onData: @escaping (Data) throws -> Void) async throws {
+        guard let auth = auth else { throw DriveError.signedOut }
+        for attempt in 0..<2 {
+            guard let token = try? await auth.token(forceNew: attempt > 0) else { throw DriveError.signedOut }
+            var r = URLRequest(url: url)
+            r.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+            if let ref = ref, let key = ref.key { r.setValue("\(ref.id)/\(key)", forHTTPHeaderField: "X-Goog-Drive-Resource-Keys") }
+            if let range = range { r.setValue(range, forHTTPHeaderField: "Range") }
+            var status = 0, failure = Data()
+            try await perform(r, onResponse: { h in
+                status = h.statusCode
+                return (200...299).contains(status) ? try onResponse(h) : true
+            }, onData: { d in
+                if (200...299).contains(status) { try onData(d) } else if failure.count < 65536 { failure.append(d) }
+            })
+            if (200...299).contains(status) { return }
+            if status == 401, attempt == 0 { continue }
+            throw DriveClient.apiError(status, failure)
+        }
+    }
+
+    static func apiError(_ status: Int, _ body: Data) -> DriveError {
+        let e = (try? JSONSerialization.jsonObject(with: body) as? [String: Any])?["error"] as? [String: Any]
+        let reason = ((e?["errors"] as? [[String: Any]])?.first?["reason"] as? String) ?? ""
+        let said = plainText(e?["message"] as? String ?? "")
+        switch reason {
+        case "downloadQuotaExceeded", "quotaExceeded", "dailyLimitExceeded": return .quota(said)
+        case "userRateLimitExceeded", "rateLimitExceeded", "sharingRateLimitExceeded": return .busy(said)
+        case "cannotDownloadFile", "cannotDownloadAbusiveFile", "cannotExportFile", "fileNotDownloadable": return .notDownloadable
+        case "exportSizeLimitExceeded": return .tooLargeToExport
+        default: break
+        }
+        switch status {
+        case 401: return .signedOut
+        case 403, 404: return .noAccess
+        case 429, 503: return .busy(said)
+        default: return .http(status)
+        }
+    }
+
+    private func apiJSON(_ url: URL, ref: DriveRef?) async throws -> [String: Any] {
+        var body = Data()
+        try await apiRequest(url, ref: ref, onResponse: { _ in true }, onData: { body.append($0) })
+        guard let j = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else { throw DriveError.http(200) }
+        return j
+    }
+
+    private func meta(_ ref: DriveRef) async throws -> [String: Any] {
+        try await apiJSON(DriveClient.apiURL("files/\(ref.id)", ["fields": DriveClient.fields]), ref: ref)
+    }
+
+    /// Turns API metadata into what the rest of SwiftD uses, following shortcuts to what they point at.
+    static func ref(_ f: [String: Any], key: String? = nil) -> (ref: DriveRef?, name: String) {
+        let name = f["name"] as? String ?? "untitled"
+        var id = f["id"] as? String ?? "", type = f["mimeType"] as? String ?? "", k = (f["resourceKey"] as? String) ?? key
+        if type == "application/vnd.google-apps.shortcut", let s = f["shortcutDetails"] as? [String: Any] {
+            id = s["targetId"] as? String ?? id
+            type = s["targetMimeType"] as? String ?? type
+            k = s["targetResourceKey"] as? String
+        }
+        if let kind = native[type] { return (DriveRef(kind: kind, id: id, key: k), name) }
+        // Forms, sites, maps and the like have nothing to download.
+        if type.hasPrefix("application/vnd.google-apps.") { return (nil, name) }
+        return (DriveRef(kind: .file, id: id, key: k), name)
+    }
+
+    fileprivate func apiResolve(_ ref: DriveRef) async throws -> DriveRef {
+        guard let r = DriveClient.ref(try await meta(ref), key: ref.key).ref else { throw DriveError.unsupported }
+        return r
+    }
+
+    fileprivate func apiList(_ folder: DriveRef) async throws -> (title: String, items: [ListedItem]) {
+        let title = try await meta(folder)["name"] as? String ?? ""
+        var items: [ListedItem] = [], page: String?
+        repeat {
+            var q = ["q": "'\(folder.id)' in parents and trashed = false", "fields": "nextPageToken,files(\(DriveClient.fields))",
+                     "pageSize": "1000", "orderBy": "folder,name_natural", "includeItemsFromAllDrives": "true"]
+            if let p = page { q["pageToken"] = p }
+            let j = try await apiJSON(DriveClient.apiURL("files", q), ref: folder)
+            for f in j["files"] as? [[String: Any]] ?? [] {
+                let (r, name) = DriveClient.ref(f)
+                // The link form lets the rest of SwiftD treat both ways of listing the same.
+                items.append(ListedItem(name: name, link: r.map(DriveClient.link) ?? "https://docs.google.com/forms/d/\(f["id"] as? String ?? "")/edit"))
+            }
+            page = j["nextPageToken"] as? String
+        } while page != nil
+        return (title, items)
+    }
+
+    static func link(_ r: DriveRef) -> String {
+        let key = r.key.map { "?resourcekey=" + $0 } ?? ""
+        switch r.kind {
+        case .folder: return "https://drive.google.com/drive/folders/\(r.id)\(key)"
+        case .document, .spreadsheets, .presentation, .drawings: return "https://docs.google.com/\(r.kind.rawValue)/d/\(r.id)/edit\(key)"
+        default: return "https://drive.google.com/file/d/\(r.id)/view\(key)"
+        }
+    }
+
+    fileprivate func apiInfo(_ ref: DriveRef) async throws -> RemoteInfo {
+        let f = try await meta(ref)
+        return RemoteInfo(name: f["name"] as? String, size: (f["size"] as? String).flatMap { Int64($0) },
+                          crc32c: (f["md5Checksum"] as? String).map { "md5:" + $0 }, modified: f["modifiedTime"] as? String)
+    }
+
+    fileprivate func apiContent(_ ref: DriveRef, offset: Int64, onStart: @escaping (RemoteInfo, Int64) throws -> Bool,
+                                onData: @escaping (Data) throws -> Void) async throws {
+        let isExport = ref.kind.exportFormat != nil
+        let url = isExport ? DriveClient.apiURL("files/\(ref.id)/export", ["mimeType": DriveClient.exportTypes[ref.kind]!])
+                           : DriveClient.apiURL("files/\(ref.id)", ["alt": "media", "acknowledgeAbuse": "false"])
+        try await apiRequest(url, ref: ref, range: offset > 0 && !isExport ? "bytes=\(offset)-" : nil, onResponse: { h in
+            var info = RemoteInfo()
+            var start: Int64 = 0
+            if h.statusCode == 206, let cr = h.value(forHTTPHeaderField: "Content-Range"), let m = firstMatch("bytes (\\d+)-\\d+/(\\d+)", cr) {
+                start = Int64(m[1])!
+                info.size = Int64(m[2])!
+            } else if h.value(forHTTPHeaderField: "Content-Encoding") == nil, !isExport {
+                info.size = h.value(forHTTPHeaderField: "Content-Length").flatMap { Int64($0) }
+            }
+            return try onStart(info, start)
+        }, onData: onData)
     }
 }
 

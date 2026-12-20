@@ -60,7 +60,10 @@ struct ContentView: View {
             if phase == .couldNotStart, engine.linkNeedsAccess { showsNoAccess = true }
         }
         .alert("This link can't be opened", isPresented: $showsNoAccess) {
-            if account.isSignedIn || account.state == .unavailable {
+            if account.isSignedIn {
+                Button("OK", role: .cancel) {}
+            } else if account.state == .noClient {
+                Button("Set up sign-in") { section = .account; afterSignIn = link }
                 Button("OK", role: .cancel) {}
             } else {
                 Button("Sign in with Google") { signInThenRetry(link) }
@@ -68,7 +71,7 @@ struct ContentView: View {
             }
         } message: {
             if let e = account.email { Text("Your account (\(e)) can't open it. Ask the owner to share it with you.") }
-            else if account.state == .unavailable { Text("It may be private, or shared only with certain people. Ask the owner to share it as \"Anyone with the link\".") }
+            else if account.state == .noClient { Text("It may be private, or shared only with certain people. If your Google account has access, set up sign-in and try again.") }
             else { Text("It may be private, or shared only with certain people. If your Google account has access, sign in and try again.") }
         }
     }
@@ -184,7 +187,7 @@ struct ContentView: View {
         case .signedIn(let e): return e
         case .signingIn: return "signing in…"
         case .expired: return "sign in again"
-        case .unavailable: return "not available"
+        case .noClient: return "not set up"
         default: return "not signed in"
         }
     }
@@ -267,9 +270,13 @@ struct ContentView: View {
             Button { engine.stop() } label: { Label(engine.isStopping ? "Stopping…" : "Stop", systemImage: "stop.fill").padding(.horizontal, 6) }
                 .disabled(engine.isStopping)
         case .finished:
-            if engine.needsSignInCount > 0, !account.isSignedIn, account.state != .unavailable {
-                let n = engine.needsSignInCount
-                PaddedButton("Sign in and retry \(n) \(n == 1 ? "file" : "files")") { signInThenRetry(nil) }.buttonStyle(.borderedProminent)
+            if engine.needsSignInCount > 0, !account.isSignedIn {
+                let n = engine.needsSignInCount, files = n == 1 ? "file" : "files"
+                if account.state == .noClient {
+                    PaddedButton("Set up sign-in for \(n) \(files)") { section = .account }.buttonStyle(.borderedProminent)
+                } else {
+                    PaddedButton("Sign in and retry \(n) \(files)") { signInThenRetry(nil) }.buttonStyle(.borderedProminent)
+                }
             }
             if engine.retryableCount > 0 {
                 PaddedButton("Retry \(engine.retryableCount) failed \(engine.retryableCount == 1 ? "file" : "files")") { follow = true; engine.retryFailed() }

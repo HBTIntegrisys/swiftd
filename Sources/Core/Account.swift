@@ -3,7 +3,7 @@ import SwiftUI
 /// The sign-in as the window sees it.
 @MainActor
 final class Account: ObservableObject {
-    enum State: Equatable { case unavailable, signedOut, signingIn, signedIn(String), expired, failed(String) }
+    enum State: Equatable { case noClient, signedOut, signingIn, signedIn(String), expired, failed(String) }
 
     @Published private(set) var state: State
     let auth: GoogleAuth
@@ -23,7 +23,7 @@ final class Account: ObservableObject {
 
     private func refresh() {
         if state == .signingIn { return }
-        if auth.client == nil { state = .unavailable }
+        if auth.client == nil { state = .noClient }
         else if auth.isSignedIn { state = .signedIn(auth.email ?? "your Google account") }
         else if auth.expired { state = .expired }
         else if case .failed = state {} else { state = .signedOut }
@@ -47,6 +47,28 @@ final class Account: ObservableObject {
                 if e != .cancelled { log.warning("Sign-in didn't finish. \(error.localizedDescription)") }
                 refresh()
             }
+        }
+    }
+
+    var client: GoogleClient? { auth.client }
+
+    /// Returns why the client can't be used, or nil once it's saved.
+    func saveClient(id: String, secret: String) -> String? {
+        if let p = GoogleClient.problem(id: id, secret: secret) { return p }
+        state = .signedOut
+        Task {
+            await auth.setClient(GoogleClient(id: id, secret: secret))
+            log.info("Google client set up (\(auth.client?.shortID ?? ""))")
+            refresh()
+        }
+        return nil
+    }
+
+    func removeClient() {
+        Task {
+            await auth.removeClient()
+            state = .noClient
+            log.info("Google client removed")
         }
     }
 
@@ -89,14 +111,71 @@ struct SettingsStrip: View {
         .overlay(alignment: .bottom) { Divider() }
     }
 
+    @State private var editing = false
+    @State private var clientID = ""
+    @State private var secret = ""
+    @State private var problem: String?
+    static let guide = URL(string: "https://developers.google.com/workspace/guides/create-credentials#desktop-app")!
+
     @ViewBuilder private var accountBody: some View {
+        if account.state == .noClient || editing { clientForm } else { signInBody }
+    }
+
+    /// The person's own Google client: where sign-in starts.
+    @ViewBuilder private var clientForm: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(editing ? "Change your Google client" : "Set up Google sign-in").fontWeight(.medium)
+            Text("Signing in is optional. It lets SwiftD download private files and subfolders your account can open, using your own Google Cloud client.")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        HStack(spacing: 4) {
+            Text("Don't have a client ID and secret?").foregroundStyle(.secondary)
+            Link("Click here for Google's guide.", destination: SettingsStrip.guide)
+        }
+        .font(.callout)
+        Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {
+            GridRow {
+                Text("Client ID").font(.callout)
+                TextField("Client ID", text: $clientID, prompt: Text("1234…apps.googleusercontent.com")).labelsHidden().textFieldStyle(.roundedBorder)
+            }
+            GridRow {
+                Text("Client secret").font(.callout)
+                SecureField("Client secret", text: $secret, prompt: Text("GOCSPX-…")).labelsHidden().textFieldStyle(.roundedBorder)
+            }
+            if let p = problem {
+                GridRow {
+                    Color.clear.gridCellUnsizedAxes([.horizontal, .vertical])
+                    Text(p).font(.callout).foregroundStyle(.red)
+                }
+            }
+            GridRow {
+                Color.clear.gridCellUnsizedAxes([.horizontal, .vertical])
+                HStack(spacing: 8) {
+                    PaddedButton("Save", action: save).buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                    if editing { PaddedButton("Cancel") { editing = false; problem = nil } }
+                }
+                .controlSize(.small)
+            }
+        }
+        .padding(.top, 4)
+        .onChange(of: clientID) { _ in problem = nil }
+        .onChange(of: secret) { _ in problem = nil }
+    }
+
+    private func save() {
+        problem = account.saveClient(id: clientID, secret: secret)
+        if problem == nil { editing = false; secret = "" }
+    }
+
+    @ViewBuilder private var signInBody: some View {
+        let tail = account.client?.shortID ?? ""
         let (title, text): (String, String) = {
             switch account.state {
-            case .unavailable: return ("Sign-in isn't available", "This copy of SwiftD was built without Google sign-in. Public links work as usual.")
-            case .signedOut: return ("Not signed in", "Sign in to also download files and subfolders that your Google account can open. SwiftD asks only to view and download, never to change anything.")
+            case .noClient: return ("", "")
+            case .signedOut: return ("Not signed in", "Your Google client is ready (\(tail)). Sign in to download files your account can open. SwiftD asks only to view and download, never to change anything.")
             case .signingIn: return ("Finish signing in in your browser", "Choose your account on Google's page and allow SwiftD to view your Drive files. You'll come back here afterwards.")
-            case .signedIn(let e): return (e, "Signed in. SwiftD uses this account for files and subfolders it can open. Kept in your Mac's Keychain; after an update, macOS may ask once to let SwiftD use it.")
-            case .expired: return ("Sign in again", "Google ended SwiftD's access, for example after a password change. Public links still work.")
+            case .signedIn(let e): return (e, "Signed in through your own Google client (\(tail)). Kept in your Mac's Keychain; after an update, macOS may ask once to let SwiftD use it.")
+            case .expired: return ("Sign in again", "Google ended SwiftD's access, for example after a password change, or after 7 days if your Google app is still in testing.")
             case .failed(let why): return ("Sign-in didn't finish", why)
             }
         }()
@@ -106,16 +185,19 @@ struct SettingsStrip: View {
         }
         HStack(spacing: 8) {
             switch account.state {
-            case .unavailable: EmptyView()
-            case .signedOut: PaddedButton("Sign in with Google") { account.signIn() }.buttonStyle(.borderedProminent)
+            case .noClient: EmptyView()
+            case .signedOut, .failed:
+                PaddedButton(account.state == .signedOut ? "Sign in with Google" : "Try again") { account.signIn() }.buttonStyle(.borderedProminent)
+                PaddedButton("Change client") { clientID = account.client?.id ?? ""; secret = ""; editing = true }
             case .signingIn:
                 PaddedButton("Open the page again") { account.openPageAgain() }
                 PaddedButton("Cancel") { account.cancel() }
-            case .signedIn: PaddedButton("Sign out") { account.signOut() }
+            case .signedIn:
+                PaddedButton("Sign out") { account.signOut() }
+                PaddedButton("Remove client") { account.removeClient() }
             case .expired:
                 PaddedButton("Sign in again") { account.signIn() }.buttonStyle(.borderedProminent)
-                PaddedButton("Sign out") { account.signOut() }
-            case .failed: PaddedButton("Try again") { account.signIn() }.buttonStyle(.borderedProminent)
+                PaddedButton("Remove client") { account.removeClient() }
             }
         }
         .controlSize(.small).padding(.top, 2)

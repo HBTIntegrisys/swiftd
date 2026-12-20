@@ -59,14 +59,13 @@ You can pause, resume or stop at any time. Stopping keeps what you have, so you 
 
 ### Sign in with Google (optional)
 
-Without signing in, SwiftD downloads anything shared as **Anyone with the link**. To also download private files and subfolders that your Google account can open, click the gear at the top right, choose **Account** and **Sign in with Google**.
+Without signing in, SwiftD downloads anything shared as **Anyone with the link**. To also download private files and subfolders that your Google account can open, sign in with your own Google Cloud client:
 
-- Your browser opens Google's page. Choose your account and allow SwiftD to view your Drive files.
-- SwiftD can only view and download. It can't change, move, share or delete anything.
-- The sign-in is kept in your Mac's Keychain. After an update, macOS may ask once to let SwiftD use it.
-- Until Google has reviewed SwiftD, only accounts added as testers can sign in, and Google shows a "hasn't verified this app" screen.
+1. Create a free Desktop app client in your Google account. [GOOGLE-SETUP.md](GOOGLE-SETUP.md) has the steps, including three that Google's own guide leaves out: turning on the Drive API, adding the `drive.readonly` permission, and publishing your app so that sign-in doesn't end every 7 days.
+2. In SwiftD, click the gear at the top right, choose **Account**, paste the client ID and secret, and click **Save**.
+3. Click **Sign in with Google** and finish in your browser.
 
-See [PRIVACY.md](PRIVACY.md). Publishers: [GOOGLE-SETUP.md](GOOGLE-SETUP.md).
+SwiftD can only view and download. It can't change, move, share or delete anything. The client and your sign-in stay in your Mac's Keychain; after an update, macOS may ask once to let SwiftD use them. See [PRIVACY.md](PRIVACY.md).
 
 ### Continue a download
 

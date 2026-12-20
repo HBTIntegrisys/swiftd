@@ -33,7 +33,7 @@ final class FakeGoogle: URLProtocol {
                 let t = FakeGoogle.lock.withLock { () -> String in FakeGoogle.token = "A\(Int.random(in: 2...999))"; return FakeGoogle.token }
                 return json(200, ["access_token": t, "expires_in": 3600])
             }
-            guard form["code"] == "CODE", form["code_verifier"]?.count ?? 0 >= 43, form["client_secret"] == "SECRET" else { return json(400, ["error": "invalid_request"]) }
+            guard form["code"] == "CODE", form["code_verifier"]?.count ?? 0 >= 43, form["client_secret"]?.hasPrefix("SECRET") == true else { return json(400, ["error": "invalid_request"]) }
             let idt = "x." + Data(#"{"email":"tester@example.com"}"#.utf8).base64URL + ".y"
             return json(200, ["access_token": FakeGoogle.token, "refresh_token": FakeGoogle.refresh, "expires_in": 3600, "scope": FakeGoogle.scope, "id_token": idt])
         }
@@ -64,7 +64,8 @@ final class FakeGoogle: URLProtocol {
 
 @MainActor func newIn140(_ log: AppLog) async {
     FakeDrive.reset(); FakeGoogle.reset()
-    let protocols: [AnyClass] = [FakeGoogle.self, FakeDrive.self], client = GoogleClient(id: "ID.apps.googleusercontent.com", secret: "SECRET")
+    let protocols: [AnyClass] = [FakeGoogle.self, FakeDrive.self]
+    func clientStore() -> MemoryStore { let m = MemoryStore(); m.item = ("SECRET", "123-abc.apps.googleusercontent.com"); return m }
     let folder = "application/vnd.google-apps.folder"
     var data: [String: Data] = [:]
     func file(_ id: String, _ name: String, in parent: String, isPublic: Bool = true) {
@@ -99,14 +100,14 @@ final class FakeGoogle: URLProtocol {
     }
 
     print("signed out")
-    var e = engine(GoogleAuth(client: client, store: MemoryStore(), protocolClasses: protocols)), dir = tempDir()
+    var e = engine(GoogleAuth(store: MemoryStore(), clientStore: clientStore(), protocolClasses: protocols)), dir = tempDir()
     e.start(link: link, destination: dir); _ = await wait { !e.isRunning }
     check(e.items.count == 2 && !tree(dir).contains { $0.contains("CAM_B") }, "the private subfolder can't be seen without signing in")
     e.start(link: folderLink(priv), destination: tempDir()); _ = await wait { !e.isRunning }
     check(e.phase == .couldNotStart && e.linkNeedsAccess, "a private link asks for sign-in")
 
     print("signing in")
-    let store = MemoryStore(), auth = GoogleAuth(client: client, store: store, protocolClasses: protocols)
+    let store = MemoryStore(), clients = clientStore(), auth = GoogleAuth(store: store, clientStore: clients, protocolClasses: protocols)
     FakeGoogle.lock.withLock { FakeGoogle.scope = "openid email" }
     check(await signIn(auth) as? SignInError == .noDrivePermission && !auth.isSignedIn && FakeGoogle.revoked == ["A1"], "unticking Drive access is caught, and that token is given back")
     FakeGoogle.lock.withLock { FakeGoogle.scope = "openid email \(GoogleAuth.scope)" }
@@ -114,7 +115,7 @@ final class FakeGoogle: URLProtocol {
     check(await signIn(auth, answer: ["code": "CODE", "state": "forged"]) != nil && !auth.isSignedIn, "a reply that doesn't match is refused")
     let err = await signIn(auth)
     check(err == nil && auth.isSignedIn && auth.email == "tester@example.com" && store.item?.token == "R1", "signs in, and keeps only the long-lived sign-in in the store \(err.map { "\($0)" } ?? "")")
-    check(GoogleAuth(client: client, store: store, protocolClasses: protocols).isSignedIn, "still signed in after reopening")
+    check(GoogleAuth(store: store, clientStore: clients, protocolClasses: protocols).isSignedIn, "still signed in after reopening")
     check(FakeGoogle.calls.filter { $0.hasPrefix("POST") }.allSatisfy { $0 == "POST /token" || $0 == "POST /revoke" }, "the only POSTs go to Google's sign-in service")
 
     print("signed in")
@@ -149,6 +150,24 @@ final class FakeGoogle: URLProtocol {
     check(DriveClient.apiError(403, Data(#"{"error":{"errors":[{"reason":"insufficientFilePermissions"}]}}"#.utf8)) == .noAccess, "no permission means no access")
     check(DriveClient.apiError(403, Data(#"{"error":{"errors":[{"reason":"exportSizeLimitExceeded"}]}}"#.utf8)) == .tooLargeToExport, "a too-large Doc says so")
     check(GoogleAuth.email("a." + Data(#"{"email":"x@y.z"}"#.utf8).base64URL + ".b") == "x@y.z" && GoogleAuth.email("junk") == nil, "email is read from Google's reply")
+
+    print("your own client")
+    check(GoogleClient.problem(id: "123-abc.apps.googleusercontent.com", secret: "GOCSPX-abcdefgh") == nil, "a real-looking client is accepted")
+    check(GoogleClient.problem(id: "", secret: "x") != nil && GoogleClient.problem(id: "hello", secret: "GOCSPX-abcdefgh") != nil && GoogleClient.problem(id: "123-abc.apps.googleusercontent.com", secret: "") == "Enter the client secret", "wrong or missing entries are explained")
+    let none = MemoryStore(), a2 = GoogleAuth(store: MemoryStore(), clientStore: none, protocolClasses: protocols)
+    let acct = Account(auth: a2, log: log)
+    check(acct.state == .noClient && a2.client == nil, "starts with no client: releases have none built in")
+    check(acct.saveClient(id: "nope", secret: "") != nil && none.item == nil, "a bad entry isn't saved")
+    check(acct.saveClient(id: " 123-abc.apps.googleusercontent.com ", secret: " SECRET1234 ") == nil, "a good entry is saved")
+    _ = await wait(3) { none.item != nil && acct.state == .signedOut }
+    check(none.item?.email == "123-abc.apps.googleusercontent.com" && none.item?.token == "SECRET1234" && a2.client?.shortID == "…3-abc", "kept in the store, trimmed; only its end is shown")
+    check(GoogleAuth(store: MemoryStore(), clientStore: none).client?.id == "123-abc.apps.googleusercontent.com", "still there after reopening")
+    _ = await signIn(a2)
+    check(a2.isSignedIn, "signs in with it")
+    await a2.setClient(GoogleClient(id: "456-def.apps.googleusercontent.com", secret: "OTHERSECRET"))
+    check(!a2.isSignedIn && a2.client?.id.hasPrefix("456") == true, "changing the client signs out")
+    _ = await signIn(a2); await a2.removeClient()
+    check(!a2.isSignedIn && a2.client == nil && none.item == nil, "Remove client removes both")
 
     print("keychain")
     let k = KeychainStore(service: "local.swiftd.test-\(UUID().uuidString)")

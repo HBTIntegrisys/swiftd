@@ -5,7 +5,7 @@ import SwiftUI
     let dir = tempDir(), log = AppLog(directory: tempDir()), e = Engine(log: log, defaults: testDefaults)
     let defaults = UserDefaults(suiteName: "ddtest")!
     defaults.set(Date().timeIntervalSince1970, forKey: "lastUpdateCheck")
-    let account = Account(auth: GoogleAuth(client: GoogleClient(id: "x", secret: "y"), store: MemoryStore()), log: log)
+    let account = Account(auth: GoogleAuth(store: MemoryStore(), clientStore: MemoryStore()), log: log)
     let recents = Recents(file: tempDir().appendingPathComponent("Recent.json"))
     let updater = Updater(app: dir, current: "1.1.0", log: log, defaults: defaults) { _, _ in fakeRelease("1.2.0") }
     func host<V: View>(_ v: V) -> NSView { let h = NSHostingView(rootView: v); if #available(macOS 14, *) { h.sceneBridgingOptions = .all }; return h }
@@ -59,8 +59,11 @@ import SwiftUI
     f.retryFailed(); _ = await wait { !f.isRunning }
     await shot("7-complete")
     await updater.check(); await shot("8-update"); updater.later()
-    let signed = Account(auth: GoogleAuth(client: GoogleClient(id: "x", secret: "y"), store: { let m = MemoryStore(); m.item = ("R", "name@example.com"); return m }()), log: log)
+    let ready: () -> MemoryStore = { let m = MemoryStore(); m.item = ("SECRET1234", "123-ab8nsbn.apps.googleusercontent.com"); return m }
+    let signed = Account(auth: GoogleAuth(store: { let m = MemoryStore(); m.item = ("R", "name@example.com"); return m }(), clientStore: ready()), log: log)
+    let withClient = Account(auth: GoogleAuth(store: MemoryStore(), clientStore: ready()), log: log)
     w.contentView = host(ContentView(engine: f, updater: updater, recents: recents, account: account, link: folderLink(ID("F")), section: .account)); await shot("15-account-out")
+    w.contentView = host(ContentView(engine: f, updater: updater, recents: recents, account: withClient, link: folderLink(ID("F")), section: .account)); await shot("15b-client-ready")
     w.contentView = host(ContentView(engine: f, updater: updater, recents: recents, account: signed, link: folderLink(ID("F")), section: .account)); await shot("16-account-in")
     w.contentView = host(ContentView(engine: f, updater: updater, recents: recents, account: signed, link: folderLink(ID("F")), section: .general)); await shot("17-general")
     FakeDrive.reset()

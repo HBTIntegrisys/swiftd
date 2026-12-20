@@ -3,16 +3,22 @@ import CryptoKit
 import Network
 import Security
 
-/// The app's sign-in ID from Google Cloud. A desktop app's "secret" isn't secret, but it is kept out of the source code.
+/// A person's own Google Cloud client (a Desktop app client), so that sign-in doesn't depend on anyone else's project.
 struct GoogleClient: Equatable {
     var id: String
     var secret: String
 
-    static let bundled: GoogleClient? = {
-        guard let id = Bundle.main.object(forInfoDictionaryKey: "GoogleClientID") as? String, !id.isEmpty,
-              let secret = Bundle.main.object(forInfoDictionaryKey: "GoogleClientSecret") as? String else { return nil }
-        return GoogleClient(id: id, secret: secret)
-    }()
+    /// Checks what was typed; returns why it can't be used, or nil.
+    static func problem(id: String, secret: String) -> String? {
+        let id = id.trimmingCharacters(in: .whitespacesAndNewlines), secret = secret.trimmingCharacters(in: .whitespacesAndNewlines)
+        if firstMatch("^[0-9]+-[a-z0-9]+\\.apps\\.googleusercontent\\.com$", id) == nil { return "Enter a client ID ending in .apps.googleusercontent.com" }
+        if secret.isEmpty { return "Enter the client secret" }
+        if secret.contains(" ") || secret.count < 10 { return "That doesn't look like a client secret" }
+        return nil
+    }
+
+    /// The end of the ID, enough to tell clients apart.
+    var shortID: String { "…" + id.replacingOccurrences(of: ".apps.googleusercontent.com", with: "").suffix(5) }
 }
 
 enum SignInError: LocalizedError, Equatable {
@@ -83,8 +89,10 @@ final class GoogleAuth: @unchecked Sendable {
     static let tokenURL = URL(string: "https://oauth2.googleapis.com/token")!
     static let revokeURL = URL(string: "https://oauth2.googleapis.com/revoke")!
 
-    let client: GoogleClient?
     private let store: TokenStore
+    private let clientStore: TokenStore
+    private var savedClient: GoogleClient?
+    var client: GoogleClient? { lock.withLock { savedClient } }
     private let session: URLSession
     private let lock = NSLock()
     private var refresh: String?
@@ -94,9 +102,12 @@ final class GoogleAuth: @unchecked Sendable {
     private(set) var expired = false
     var onChange: (() -> Void)?
 
-    init(client: GoogleClient? = .bundled, store: TokenStore = KeychainStore(), protocolClasses: [AnyClass]? = nil) {
-        self.client = client
+    init(store: TokenStore = KeychainStore(), clientStore: TokenStore = KeychainStore(service: "local.swiftd.google-client"),
+         protocolClasses: [AnyClass]? = nil) {
         self.store = store
+        self.clientStore = clientStore
+        // Kept like a sign-in: the secret as the item's data, the ID as its account.
+        if let c = clientStore.load(), !c.email.isEmpty { savedClient = GoogleClient(id: c.email, secret: c.token) }
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 30
         if let p = protocolClasses { config.protocolClasses = p }
@@ -164,6 +175,22 @@ final class GoogleAuth: @unchecked Sendable {
             email = mail
             expired = false
         }
+        onChange?()
+    }
+
+    /// Saves the person's own client. A different client means a fresh sign-in.
+    func setClient(_ c: GoogleClient) async {
+        let clean = GoogleClient(id: c.id.trimmingCharacters(in: .whitespacesAndNewlines), secret: c.secret.trimmingCharacters(in: .whitespacesAndNewlines))
+        if client != clean, isSignedIn { await signOut() }
+        clientStore.save(token: clean.secret, email: clean.id)
+        lock.withLock { savedClient = clean }
+        onChange?()
+    }
+
+    func removeClient() async {
+        await signOut()
+        clientStore.remove()
+        lock.withLock { savedClient = nil; expired = false }
         onChange?()
     }
 

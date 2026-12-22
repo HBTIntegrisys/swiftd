@@ -62,6 +62,8 @@ You can pause, resume or stop at any time. Stopping keeps what you have, so you 
 Without signing in, SwiftD downloads anything shared as **Anyone with the link**. To also download private files and subfolders that your Google account can open, sign in with your own Google Cloud client:
 
 1. Create a free Desktop app client in your Google account. [GOOGLE-SETUP.md](GOOGLE-SETUP.md) has the steps, including three that Google's own guide leaves out: turning on the Drive API, adding the `drive.readonly` permission, and publishing your app so that sign-in doesn't end every 7 days.
+   - **Use a new Google Cloud project just for SwiftD.** A project shared with another app shows that app's name and can block you.
+   - **Add yourself as a test user,** or choose **Internal** if you have a Google Workspace account. Otherwise Google shows "Access blocked". See [Troubleshooting](GOOGLE-SETUP.md#troubleshooting).
 2. In SwiftD, click the gear at the top right, choose **Account**, paste the client ID and secret, and click **Save**.
 3. Click **Sign in with Google** and finish in your browser.
 
